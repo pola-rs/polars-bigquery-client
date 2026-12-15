@@ -20,6 +20,8 @@ nav:
     - Contributing:
       - development/contributing/index.md
       - Tasks: development/contributing/maskfile.md
+  - Releases:
+    - Changelog: releases/changelog.md
 
 validation:
   links:

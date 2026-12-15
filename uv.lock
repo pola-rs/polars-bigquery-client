@@ -18,7 +18,7 @@ members = [
 
 [[package]]
 name = "arrow-bigquery"
-version = "0.3.2"
+version = "0.4.0"
 source = { editable = "py-arrow-bigquery" }
 dependencies = [
     { name = "cachetools" },
@@ -636,7 +636,7 @@ wheels = [
 
 [[package]]
 name = "polars-bigquery"
-version = "0.3.2"
+version = "0.4.0"
 source = { editable = "py-polars-bigquery" }
 dependencies = [
     { name = "arrow-bigquery" },
