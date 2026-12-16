@@ -6,7 +6,6 @@ import enum
 import logging
 import os
 import threading
-from typing import Literal
 
 import polars as pl
 from polars.datatypes import DataType, DataTypeClass
@@ -95,7 +94,7 @@ _SIMPLE_DTYPE_TO_BQ_TYPE: tuple[
     (pl.Struct, BQType.STRUCT),
 )
 
-_BQ_TYPE_WIDTH_RANK: dict[BQType | None, int] = {
+_BQ_TYPE_WIDTH_RANK: dict[BQType, int] = {
     BQType.BOOL: 1,
     BQType.DATE: 2,
     BQType.INT64: 3,
@@ -297,31 +296,17 @@ def polars_dtype_to_bq_type(dtype: DataType | DataTypeClass) -> BQType | None:
     return None
 
 
-def polars_datetime_time_unit(
-    dtype: DataType | DataTypeClass,
-) -> Literal["ms", "us", "ns"] | None:
-    """Return the time unit of a Polars ``Datetime`` dtype, or ``None`` for other dtypes."""
-    if isinstance(dtype, type):
-        if issubclass(dtype, pl.Datetime):
-            return "us"
-        return None
-    if isinstance(dtype, pl.Datetime):
-        return dtype.time_unit
-    return None
+def polars_schema_to_bq_types(schema: pl.Schema) -> dict[str, BQType]:
+    """Map columns of a Polars ``Schema`` to ``BQType``, omitting unmapped dtypes."""
+    bq_types: dict[str, BQType] = {}
+    for name, dtype in schema.items():
+        bq_type = polars_dtype_to_bq_type(dtype)
+        if bq_type is not None:
+            bq_types[name] = bq_type
+    return bq_types
 
 
-def polars_decimal_supports_one(dtype: DataType | DataTypeClass) -> bool:
-    """Return True if a Polars ``Decimal`` dtype can represent integer value ``1``."""
-    if isinstance(dtype, pl.Decimal) and dtype.precision is not None:
-        return (dtype.precision - dtype.scale) >= 1
-    return True
-
-
-def column_width_rank(
-    dtype: DataType | DataTypeClass,
-    *,
-    bq_type: BQType | None = None,
-) -> int:
+def column_width_rank(dtype: DataType | DataTypeClass) -> int:
     """Return a deterministic storage-width rank (1=narrowest, 6=nested, 7=unknown).
 
     Ranks follow BigQuery wire widths across the 14 supported `BQType` values
@@ -330,12 +315,7 @@ def column_width_rank(
     unsupported dtypes (including nested `BIGNUMERIC` / `Duration` / `Float16`
     inside `List`/`Struct`/`BaseExtension`) so zero-column fallback prioritizes
     every valid BigQuery type first.
-
-    When `bq_type` is supplied (e.g. from authoritative BigQuery REST metadata),
-    it takes precedence over inferring the BigQuery type from `dtype`.
     """
-    if bq_type is not None:
-        return _BQ_TYPE_WIDTH_RANK.get(bq_type, 7)
     if isinstance(dtype, type):
         resolved = polars_dtype_to_bq_type(dtype)
         return _BQ_TYPE_WIDTH_RANK[resolved] if resolved is not None else 7
@@ -373,7 +353,6 @@ __all__ = [
     "build_extension_dtype",
     "column_width_rank",
     "has_bignumeric_dtype",
-    "polars_datetime_time_unit",
-    "polars_decimal_supports_one",
     "polars_dtype_to_bq_type",
+    "polars_schema_to_bq_types",
 ]

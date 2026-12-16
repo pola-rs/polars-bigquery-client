@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import dataclasses
+import types
 
 import arrow_bigquery
 import polars as pl
 import pytest
 from polars_bigquery.core.executors.base import PlanExecutor, apply_local_plan
 from polars_bigquery.core.plan import (
+    _EMPTY_BQ_TYPES,
     Filter,
     PlanNode,
     Project,
@@ -19,6 +21,7 @@ from polars_bigquery.core.plan import (
     decompose_linear_plan,
     validate_and_normalize_linear_plan,
 )
+from polars_bigquery.core.types import BQType
 
 
 def _table_id() -> arrow_bigquery.BigQueryTableId:
@@ -26,7 +29,7 @@ def _table_id() -> arrow_bigquery.BigQueryTableId:
 
 
 def test_query_scan_validation_and_immutability() -> None:
-    scan = QueryScan(raw_query="SELECT a, b FROM t", columns=("a", "b"))
+    scan = QueryScan(raw_query="SELECT a, b FROM t", columns=("a", "b"), bq_types={})
     assert scan.children() == ()
     assert scan.maintain_order is True
     assert scan.arrow_buffer_compression == "lz4frame"
@@ -40,22 +43,24 @@ def test_query_scan_validation_and_immutability() -> None:
         "use_query_cache",
         "explicit_schema",
         "maximum_bytes_billed",
+        "bq_types",
     ]
-    assert isinstance(hash(scan), int)
+    with pytest.raises(TypeError, match="unhashable"):
+        hash(scan)
 
     with pytest.raises(dataclasses.FrozenInstanceError):
         scan.raw_query = "SELECT 2"  # type: ignore[misc]
 
     with pytest.raises(ValueError, match="at least one column"):
-        QueryScan(raw_query="SELECT 1", columns=())
+        QueryScan(raw_query="SELECT 1", columns=(), bq_types={})
 
     with pytest.raises(ValueError, match="unique"):
-        QueryScan(raw_query="SELECT 1", columns=("a", "b", "a"))
+        QueryScan(raw_query="SELECT 1", columns=("a", "b", "a"), bq_types={})
 
 
 def test_table_scan_validation_and_mutation_isolation() -> None:
     caller_schema = pl.Schema({"a": pl.Int64(), "b": pl.String()})
-    scan = TableScan(table_ref=_table_id(), schema=caller_schema)
+    scan = TableScan(table_ref=_table_id(), schema=caller_schema, bq_types={})
     assert scan.children() == ()
     assert scan.columns == ("a", "b")
     assert scan.maintain_order is False
@@ -65,26 +70,119 @@ def test_table_scan_validation_and_mutation_isolation() -> None:
     assert list(scan.schema.keys()) == ["a", "b"]
     assert scan.columns == ("a", "b")
 
-    # TableScan holds pl.Schema (unhashable OrderedDict subclass).
+    # TableScan holds pl.Schema (unhashable OrderedDict subclass) and MappingProxyType.
     with pytest.raises(TypeError, match="unhashable"):
         hash(scan)
 
     with pytest.raises(ValueError, match="non-empty schema"):
-        TableScan(table_ref=_table_id(), schema=pl.Schema())
+        TableScan(table_ref=_table_id(), schema=pl.Schema(), bq_types={})
 
     with pytest.raises(TypeError):
         TableScan(
             table_ref=_table_id(),
             schema={"a": pl.Datetime},  # type: ignore[arg-type]
+            bq_types={},
         )
 
 
+def test_scan_nodes_bq_types_validation_and_freezing() -> None:
+    schema = pl.Schema({"a": pl.Int64(), "b": pl.String()})
+
+    for owner, factory in (
+        (
+            "QueryScan",
+            lambda **kw: QueryScan(
+                raw_query="SELECT a, b FROM t", columns=("a", "b"), **kw
+            ),
+        ),
+        (
+            "TableScan",
+            lambda **kw: TableScan(table_ref=_table_id(), schema=schema, **kw),
+        ),
+    ):
+        # Missing bq_types raises TypeError.
+        with pytest.raises(TypeError):
+            factory()
+
+        # Non-Mapping (including None) raises TypeError.
+        for bad_mapping in (None, [("a", BQType.INT64)], "INT64", 42):
+            with pytest.raises(
+                TypeError, match=rf"{owner}\.bq_types must be a Mapping"
+            ):
+                factory(bq_types=bad_mapping)
+
+        # Non-str keys raise TypeError before unknown-column ValueError.
+        for bad_keys in ({1: BQType.INT64}, {"z": BQType.INT64, 1: BQType.INT64}):
+            with pytest.raises(TypeError, match=rf"{owner}\.bq_types keys must be str"):
+                factory(bq_types=bad_keys)
+
+        # Non-BQType values raise TypeError naming the column (before unknown-column).
+        for bad_vals, col_name in (
+            ({"a": None}, "a"),
+            ({"a": "INT64"}, "a"),
+            ({"z": "INT64"}, "z"),
+        ):
+            with pytest.raises(
+                TypeError,
+                match=rf"{owner}\.bq_types values must be BQType.*'{col_name}'",
+            ):
+                factory(bq_types=bad_vals)
+
+        # Unknown column keys raise ValueError listing them in sorted order.
+        with pytest.raises(
+            ValueError,
+            match=rf"{owner}\.bq_types contains unknown column\(s\): \['m', 'z'\]\.",
+        ):
+            factory(bq_types={"z": BQType.INT64, "a": BQType.INT64, "m": BQType.STRING})
+
+        # Empty dict returns shared _EMPTY_BQ_TYPES singleton.
+        empty_scan = factory(bq_types={})
+        assert empty_scan.bq_types is _EMPTY_BQ_TYPES
+
+        # Subsets are accepted, wrapped in MappingProxyType, and isolated from mutation.
+        caller_types = {"a": BQType.INT64}
+        subset_scan = factory(bq_types=caller_types)
+        assert isinstance(subset_scan.bq_types, types.MappingProxyType)
+        assert dict(subset_scan.bq_types) == {"a": BQType.INT64}
+        caller_types["b"] = BQType.STRING
+        caller_types["a"] = BQType.FLOAT64
+        assert dict(subset_scan.bq_types) == {"a": BQType.INT64}
+        with pytest.raises(TypeError):
+            subset_scan.bq_types["a"] = BQType.BOOL  # type: ignore[index]
+
+    # Passing bq_types positionally raises TypeError on both nodes.
+    with pytest.raises(TypeError):
+        QueryScan(  # type: ignore[misc]
+            "SELECT a FROM t",
+            ("a",),
+            True,
+            "lz4frame",
+            None,
+            False,
+            None,
+            {},
+        )
+    with pytest.raises(TypeError):
+        TableScan(_table_id(), schema, False, {})  # type: ignore[misc]
+
+    # Explicit TableScan bq_types overrides a pl.String schema column (load-as-storage).
+    override_scan = TableScan(
+        table_ref=_table_id(),
+        schema=pl.Schema({"payload": pl.String()}),
+        bq_types={"payload": BQType.JSON},
+    )
+    assert override_scan.schema["payload"] == pl.String()
+    assert override_scan.bq_types["payload"] is BQType.JSON
+
+
 def test_filter_equality_and_unhashable() -> None:
-    scan = QueryScan(raw_query="SELECT a FROM t", columns=("a", "b"))
+    scan = QueryScan(raw_query="SELECT a FROM t", columns=("a", "b"), bq_types={})
     f1 = Filter(input=scan, predicate=pl.col("a") == 1)
     f2 = Filter(input=scan, predicate=pl.col("a") == 1)
     f3 = Filter(input=scan, predicate=pl.col("a") == 2)
-    other_scan = QueryScan(raw_query="SELECT a FROM other", columns=("a", "b"))
+    other_scan = QueryScan(
+        raw_query="SELECT a FROM other", columns=("a", "b"), bq_types={}
+    )
     f4 = Filter(input=other_scan, predicate=pl.col("a") == 1)
 
     assert f1.children() == (scan,)
@@ -99,7 +197,7 @@ def test_filter_equality_and_unhashable() -> None:
 
 
 def test_slice_validation_and_children() -> None:
-    scan = QueryScan(raw_query="SELECT a FROM t", columns=("a",))
+    scan = QueryScan(raw_query="SELECT a FROM t", columns=("a",), bq_types={})
 
     s_zero = Slice(input=scan, offset=0, length=0)
     assert s_zero.children() == (scan,)
@@ -119,7 +217,7 @@ def test_slice_validation_and_children() -> None:
 
 
 def test_project_validation_and_children() -> None:
-    scan = QueryScan(raw_query="SELECT a, b FROM t", columns=("a", "b"))
+    scan = QueryScan(raw_query="SELECT a, b FROM t", columns=("a", "b"), bq_types={})
     empty = Project(input=scan, columns=())
     assert empty.children() == (scan,)
     assert empty.columns == ()
@@ -129,7 +227,7 @@ def test_project_validation_and_children() -> None:
 
 
 def test_decompose_linear_plan_and_unknown_node() -> None:
-    scan = QueryScan(raw_query="SELECT a, b FROM t", columns=("a", "b"))
+    scan = QueryScan(raw_query="SELECT a, b FROM t", columns=("a", "b"), bq_types={})
     s_leaf, ops_leaf = decompose_linear_plan(scan)
     assert s_leaf == scan
     assert ops_leaf == ()
@@ -150,7 +248,9 @@ def test_decompose_linear_plan_and_unknown_node() -> None:
 
 
 def test_validate_and_normalize_linear_plan_visibility_checks() -> None:
-    scan = QueryScan(raw_query="SELECT a, b, c FROM t", columns=("a", "b", "c"))
+    scan = QueryScan(
+        raw_query="SELECT a, b, c FROM t", columns=("a", "b", "c"), bq_types={}
+    )
 
     # 0-Project plan: unknown column in Filter
     with pytest.raises(ValueError, match="Filter references unknown or hidden"):
@@ -186,7 +286,9 @@ def test_validate_and_normalize_linear_plan_visibility_checks() -> None:
 
 
 def test_validate_and_normalize_collapses_intermediate_projects() -> None:
-    scan = QueryScan(raw_query="SELECT a, b, c FROM t", columns=("a", "b", "c"))
+    scan = QueryScan(
+        raw_query="SELECT a, b, c FROM t", columns=("a", "b", "c"), bq_types={}
+    )
     p1 = Filter(input=scan, predicate=pl.col("c") > 0)
     p2 = Project(input=p1, columns=("a", "b"))
     p3 = Slice(input=p2, offset=1, length=5)
@@ -219,6 +321,7 @@ def test_validate_and_normalize_no_ops_and_table_scan() -> None:
     tscan = TableScan(
         table_ref=_table_id(),
         schema=pl.Schema({"a": pl.Int64(), "b": pl.String()}),
+        bq_types={},
     )
     src, ops, norm = validate_and_normalize_linear_plan(tscan)
     assert src == tscan
@@ -227,7 +330,7 @@ def test_validate_and_normalize_no_ops_and_table_scan() -> None:
 
 
 def test_build_io_source_plan_variants() -> None:
-    scan = QueryScan(raw_query="SELECT a, b FROM t", columns=("a", "b"))
+    scan = QueryScan(raw_query="SELECT a, b FROM t", columns=("a", "b"), bq_types={})
 
     plan_all = build_io_source_plan(
         scan, with_columns=None, predicate=None, n_rows=None
@@ -248,7 +351,7 @@ def test_build_io_source_plan_variants() -> None:
 
 
 def test_apply_local_plan_operator_orderings() -> None:
-    scan = QueryScan(raw_query="SELECT a, b FROM t", columns=("a", "b"))
+    scan = QueryScan(raw_query="SELECT a, b FROM t", columns=("a", "b"), bq_types={})
     base = pl.LazyFrame({"a": [1, 2, 3, 4, 5, 6], "b": ["u", "v", "w", "x", "y", "z"]})
 
     # Filter -> Slice(1, 2) -> Project(("b", "a"))
@@ -307,6 +410,7 @@ def test_query_scan_maximum_bytes_billed_validation() -> None:
             raw_query="SELECT a FROM t",
             columns=("a",),
             maximum_bytes_billed=0,
+            bq_types={},
         ).maximum_bytes_billed
         == 0
     )
@@ -315,6 +419,7 @@ def test_query_scan_maximum_bytes_billed_validation() -> None:
             raw_query="SELECT a FROM t",
             columns=("a",),
             maximum_bytes_billed=MAX_BIGQUERY_INT64,
+            bq_types={},
         ).maximum_bytes_billed
         == MAX_BIGQUERY_INT64
     )
@@ -325,6 +430,7 @@ def test_query_scan_maximum_bytes_billed_validation() -> None:
                 raw_query="SELECT a FROM t",
                 columns=("a",),
                 maximum_bytes_billed=bad_type,  # type: ignore[arg-type]
+                bq_types={},
             )
 
     for bad_neg in (-1, -(10**5000)):
@@ -335,6 +441,7 @@ def test_query_scan_maximum_bytes_billed_validation() -> None:
                 raw_query="SELECT a FROM t",
                 columns=("a",),
                 maximum_bytes_billed=bad_neg,
+                bq_types={},
             )
 
     for bad_huge in (MAX_BIGQUERY_INT64 + 1, 10**5000):
@@ -345,13 +452,14 @@ def test_query_scan_maximum_bytes_billed_validation() -> None:
                 raw_query="SELECT a FROM t",
                 columns=("a",),
                 maximum_bytes_billed=bad_huge,
+                bq_types={},
             )
 
 
 def test_validate_and_normalize_rejects_unexpanded_selectors() -> None:
     import polars.selectors as cs
 
-    scan = QueryScan(raw_query="SELECT a, b FROM t", columns=("a", "b"))
+    scan = QueryScan(raw_query="SELECT a, b FROM t", columns=("a", "b"), bq_types={})
     for expr in (
         pl.all_horizontal(pl.col("a", "b") == 1),
         pl.any_horizontal(pl.all() > 0),
@@ -366,7 +474,7 @@ def test_validate_and_normalize_rejects_unexpanded_selectors() -> None:
 def test_apply_local_plan_rejects_oversized_slice_and_streaming_handles_it() -> None:
     from polars_bigquery.core.executors.base import execute_local_plan_batches
 
-    scan = QueryScan(raw_query="SELECT a, b FROM t", columns=("a", "b"))
+    scan = QueryScan(raw_query="SELECT a, b FROM t", columns=("a", "b"), bq_types={})
     u64_max = (1 << 64) - 1
     big_slice = Project(
         input=Filter(
@@ -407,7 +515,7 @@ def test_iter_apply_ops_binds_chained_filters_and_projects_independently() -> No
         execute_local_plan_batches,
     )
 
-    scan = QueryScan(raw_query="SELECT a, b FROM t", columns=("a", "b"))
+    scan = QueryScan(raw_query="SELECT a, b FROM t", columns=("a", "b"), bq_types={})
     df = pl.DataFrame({"a": [1, 2, 3, 4], "b": [10, 10, 10, 20]})
 
     chained_filters = (
@@ -440,7 +548,7 @@ def test_iter_apply_ops_binds_chained_filters_and_projects_independently() -> No
 def test_iter_apply_ops_closes_upstream_iterator_on_early_exit() -> None:
     from polars_bigquery.core.executors.base import _iter_apply_ops
 
-    scan = QueryScan(raw_query="SELECT a FROM t", columns=("a",))
+    scan = QueryScan(raw_query="SELECT a FROM t", columns=("a",), bq_types={})
 
     closed_zero = False
     pulled_zero = 0

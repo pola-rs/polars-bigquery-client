@@ -20,6 +20,7 @@ from polars_bigquery.core.types import (
     GEOGRAPHY_EXTENSION_METADATA,
     GEOGRAPHY_EXTENSION_NAME,
     JSON_EXTENSION_NAME,
+    BQType,
 )
 from polars_bigquery.exceptions import (
     BigQueryError,
@@ -2401,6 +2402,7 @@ def test_client_scan_query_with_udf_filter_degrades_gracefully(mock_arrow_client
         columns=("a",),
         maintain_order=False,
         explicit_schema=True,
+        bq_types={"a": BQType.INT64},
     )
     plan = Project(input=Filter(input=scan, predicate=udf_pred), columns=("a",))
     executor = QueryExecutor(mock_arrow_client)
@@ -3050,3 +3052,164 @@ def test_scan_table_zero_column_preserves_height_across_batches(
     assert lf.select(pl.len()).collect().item() == 5
     assert lf.limit(2).select(pl.len()).collect().item() == 2
     assert lf.filter(pl.col("num") > 10).select(pl.len()).collect().item() == 3
+
+
+def test_client_scan_propagates_bq_types_for_metadata_and_load_as_storage(
+    mock_arrow_client,
+):
+    from polars_bigquery.core.plan import QueryScan, TableScan
+
+    captured_table_scans: list[TableScan] = []
+    captured_query_scans: list[QueryScan] = []
+
+    def _record_table_scan(*args, **kwargs):
+        scan = TableScan(*args, **kwargs)
+        captured_table_scans.append(scan)
+        return scan
+
+    def _record_query_scan(*args, **kwargs):
+        scan = QueryScan(*args, **kwargs)
+        captured_query_scans.append(scan)
+        return scan
+
+    fields = [
+        {"name": "id", "type": "INT64"},
+        {"name": "payload", "type": "JSON"},
+        {"name": "geo", "type": "GEOGRAPHY"},
+        {"name": "payloads", "type": "JSON", "mode": "REPEATED"},
+    ]
+    registered: list[str] = []
+    try:
+        for ext_name in (JSON_EXTENSION_NAME, GEOGRAPHY_EXTENSION_NAME):
+            pl.register_extension_type(ext_name, as_storage=True)
+            registered.append(ext_name)
+
+        client = Client(quota_project_id="test-proj")
+        with (
+            patch(
+                "polars_bigquery.core.bigquery_rest.get_table_metadata",
+                return_value={
+                    "schema": {"fields": fields},
+                    "timePartitioning": {"type": "DAY"},
+                },
+            ),
+            patch(
+                "polars_bigquery._read_bigquery.TableScan",
+                side_effect=_record_table_scan,
+            ),
+        ):
+            table_lf = client.scan_table("my-project.my_dataset.tbl")
+
+        assert table_lf.collect_schema() == pl.Schema(
+            {
+                "id": pl.Int64(),
+                "payload": pl.String(),
+                "geo": pl.String(),
+                "payloads": pl.List(pl.String()),
+                "_PARTITIONDATE": pl.Date(),
+                "_PARTITIONTIME": pl.Datetime("us", "UTC"),
+            }
+        )
+        assert len(captured_table_scans) == 1
+        assert dict(captured_table_scans[0].bq_types) == {
+            "id": BQType.INT64,
+            "payload": BQType.JSON,
+            "geo": BQType.GEOGRAPHY,
+            "payloads": BQType.ARRAY,
+            "_PARTITIONDATE": BQType.DATE,
+            "_PARTITIONTIME": BQType.TIMESTAMP,
+        }
+
+        import json
+
+        mock_arrow_client.read_query.return_value = pl.DataFrame(
+            {
+                "bigquerySchema": [json.dumps({"fields": fields})],
+                "statementType": ["SELECT"],
+            }
+        )
+        with patch(
+            "polars_bigquery._read_bigquery.QueryScan",
+            side_effect=_record_query_scan,
+        ):
+            query_lf = client.scan_query(
+                "SELECT id, payload, geo, payloads FROM t",
+                maintain_order=False,
+            )
+
+        assert query_lf.collect_schema() == pl.Schema(
+            {
+                "id": pl.Int64(),
+                "payload": pl.String(),
+                "geo": pl.String(),
+                "payloads": pl.List(pl.String()),
+            }
+        )
+        assert len(captured_query_scans) == 1
+        assert dict(captured_query_scans[0].bq_types) == {
+            "id": BQType.INT64,
+            "payload": BQType.JSON,
+            "geo": BQType.GEOGRAPHY,
+            "payloads": BQType.ARRAY,
+        }
+    finally:
+        for ext_name in registered:
+            pl.unregister_extension_type(ext_name)
+
+
+def test_client_scan_propagates_bq_types_for_explicit_schema(mock_arrow_client):
+    from polars_bigquery.core.plan import QueryScan, TableScan
+
+    captured_table_scans: list[TableScan] = []
+    captured_query_scans: list[QueryScan] = []
+
+    def _record_table_scan(*args, **kwargs):
+        scan = TableScan(*args, **kwargs)
+        captured_table_scans.append(scan)
+        return scan
+
+    def _record_query_scan(*args, **kwargs):
+        scan = QueryScan(*args, **kwargs)
+        captured_query_scans.append(scan)
+        return scan
+
+    explicit_schema = {
+        "id": pl.Int64(),
+        "name": pl.String(),
+        "payload": polars_bigquery.dtypes.JSON,
+        "geo": polars_bigquery.dtypes.GEOGRAPHY,
+        "amount": pl.Decimal(38, 9),
+        "cat": pl.Categorical(),
+        "dur": pl.Duration("us"),
+        "bad_dec": pl.Decimal(38, 2),
+    }
+    expected_bq_types = {
+        "id": BQType.INT64,
+        "name": BQType.STRING,
+        "payload": BQType.JSON,
+        "geo": BQType.GEOGRAPHY,
+        "amount": BQType.NUMERIC,
+    }
+
+    client = Client(quota_project_id="test-proj")
+    with (
+        patch(
+            "polars_bigquery._read_bigquery.TableScan",
+            side_effect=_record_table_scan,
+        ),
+        patch(
+            "polars_bigquery._read_bigquery.QueryScan",
+            side_effect=_record_query_scan,
+        ),
+    ):
+        client.scan_table("my-project.my_dataset.tbl", schema=explicit_schema)
+        client.scan_query(
+            "SELECT id, name FROM t",
+            schema=explicit_schema,
+            maintain_order=False,
+        )
+
+    assert len(captured_table_scans) == 1
+    assert dict(captured_table_scans[0].bq_types) == expected_bq_types
+    assert len(captured_query_scans) == 1
+    assert dict(captured_query_scans[0].bq_types) == expected_bq_types

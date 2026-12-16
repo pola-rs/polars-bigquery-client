@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import types
+from typing import Any
+
 import polars as pl
 import polars_bigquery
 import pytest
@@ -7,15 +10,20 @@ from polars_bigquery.core.schema import (
     MAX_SCHEMA_NESTING_DEPTH,
     ExtractedSchema,
     SkippedColumn,
-    extract_polars_schema_from_fields,
+    extract_schema_from_fields,
     extract_schema_metadata,
 )
 from polars_bigquery.core.types import (
     GEOGRAPHY_EXTENSION_METADATA,
     GEOGRAPHY_EXTENSION_NAME,
     JSON_EXTENSION_NAME,
+    BQType,
 )
 from polars_bigquery.exceptions import BigQueryError, UnsupportedTypeError
+
+
+def extract_polars_schema_from_fields(*args: Any, **kwargs: Any) -> pl.Schema:
+    return extract_schema_from_fields(*args, **kwargs).polars_schema
 
 
 def test_extract_polars_schema_primitive_types(monkeypatch):
@@ -63,6 +71,26 @@ def test_extract_polars_schema_primitive_types(monkeypatch):
     assert schema["string_col"] == pl.String()
     assert schema["time_col"] == pl.Time()
     assert schema["timestamp_col"] == pl.Datetime(time_unit="us", time_zone="UTC")
+    assert isinstance(extracted.bq_types, types.MappingProxyType)
+    assert set(extracted.bq_types) == set(schema)
+    assert dict(extracted.bq_types) == {
+        "bool_col": BQType.BOOL,
+        "bool_alias": BQType.BOOL,
+        "bytes_col": BQType.BYTES,
+        "date_col": BQType.DATE,
+        "datetime_col": BQType.DATETIME,
+        "geo_col": BQType.GEOGRAPHY,
+        "json_col": BQType.JSON,
+        "float_col": BQType.FLOAT64,
+        "float64_col": BQType.FLOAT64,
+        "int_col": BQType.INT64,
+        "int64_col": BQType.INT64,
+        "numeric_col": BQType.NUMERIC,
+        "decimal_col": BQType.NUMERIC,
+        "string_col": BQType.STRING,
+        "time_col": BQType.TIME,
+        "timestamp_col": BQType.TIMESTAMP,
+    }
 
 
 def test_extract_polars_schema_repeated_and_extension_nesting(monkeypatch):
@@ -125,6 +153,14 @@ def test_extract_polars_schema_repeated_and_extension_nesting(monkeypatch):
             ]
         )
     )
+    assert isinstance(extracted.bq_types, types.MappingProxyType)
+    assert dict(extracted.bq_types) == {
+        "int_array": BQType.ARRAY,
+        "json_array": BQType.ARRAY,
+        "geo_array": BQType.ARRAY,
+        "struct_with_ext_arrays": BQType.STRUCT,
+        "array_of_structs": BQType.ARRAY,
+    }
 
 
 def test_extract_schema_deeply_nested_structs_with_datetime_subfields(monkeypatch):
@@ -240,6 +276,13 @@ def test_extract_schema_under_load_as_storage(monkeypatch):
             "g_arr": pl.List(pl.String()),
         }
     )
+    assert isinstance(extracted.bq_types, types.MappingProxyType)
+    assert dict(extracted.bq_types) == {
+        "j": BQType.JSON,
+        "g": BQType.GEOGRAPHY,
+        "j_arr": BQType.ARRAY,
+        "g_arr": BQType.ARRAY,
+    }
 
 
 def test_extract_schema_under_registered_as_storage(monkeypatch):
@@ -258,6 +301,7 @@ def test_extract_schema_under_registered_as_storage(monkeypatch):
         assert extracted.polars_schema == pl.Schema(
             {"j": pl.String(), "j_arr": pl.List(pl.String())}
         )
+        assert dict(extracted.bq_types) == {"j": BQType.JSON, "j_arr": BQType.ARRAY}
     finally:
         pl.unregister_extension_type(JSON_EXTENSION_NAME)
 
@@ -347,6 +391,8 @@ def test_extract_schema_omits_unsupported_top_level_and_nested_columns():
     }
     extracted = extract_schema_metadata(metadata)
     assert extracted.polars_schema == pl.Schema({"id": pl.Int64()})
+    assert isinstance(extracted.bq_types, types.MappingProxyType)
+    assert dict(extracted.bq_types) == {"id": BQType.INT64}
     assert extracted.skipped_columns == (
         SkippedColumn("bn", "BIGNUMERIC", "bn"),
         SkippedColumn("bd", "BIGNUMERIC", "bd"),
@@ -513,6 +559,11 @@ def test_extract_schema_empty_partition_field_and_no_overwrite():
             "_PARTITIONTIME": pl.Datetime("us", "UTC"),
         }
     )
+    assert dict(extracted.bq_types) == {
+        "val": BQType.INT64,
+        "_PARTITIONDATE": BQType.STRING,
+        "_PARTITIONTIME": BQType.TIMESTAMP,
+    }
 
 
 def test_extract_schema_skipped_partitiontime_prevents_pseudo_column_shadowing():
@@ -531,6 +582,10 @@ def test_extract_schema_skipped_partitiontime_prevents_pseudo_column_shadowing()
         {"ok": pl.Int64(), "_PARTITIONDATE": pl.Date()}
     )
     assert "_PARTITIONTIME" not in extracted.polars_schema
+    assert dict(extracted.bq_types) == {
+        "ok": BQType.INT64,
+        "_PARTITIONDATE": BQType.DATE,
+    }
     assert extracted.skipped_columns == (
         SkippedColumn("_PARTITIONTIME", "INTERVAL", "_PARTITIONTIME"),
     )
@@ -844,3 +899,102 @@ def test_extract_polars_schema_from_fields_preserves_nested_paths_in_errors():
         match=r"unexpected BigQuery type: future_type \(column 'evt' \(at 'evt\.u'\)\)",
     ):
         extract_polars_schema_from_fields(nested_unknown)
+
+
+def test_extract_schema_metadata_ingestion_time_partition_bq_types():
+    daily = extract_schema_metadata(
+        {
+            "schema": {"fields": [{"name": "id", "type": "INT64"}]},
+            "timePartitioning": {"type": "DAY"},
+        }
+    )
+    assert isinstance(daily.bq_types, types.MappingProxyType)
+    assert dict(daily.bq_types) == {
+        "id": BQType.INT64,
+        "_PARTITIONDATE": BQType.DATE,
+        "_PARTITIONTIME": BQType.TIMESTAMP,
+    }
+    assert set(daily.bq_types) == set(daily.polars_schema)
+
+    hourly = extract_schema_metadata(
+        {
+            "schema": {"fields": [{"name": "id", "type": "INT64"}]},
+            "timePartitioning": {"type": "HOUR"},
+        }
+    )
+    assert dict(hourly.bq_types) == {
+        "id": BQType.INT64,
+        "_PARTITIONTIME": BQType.TIMESTAMP,
+    }
+    assert set(hourly.bq_types) == set(hourly.polars_schema)
+
+
+def test_extract_schema_from_fields_bq_types_and_validation(monkeypatch):
+    monkeypatch.delenv("POLARS_UNKNOWN_EXTENSION_TYPE_BEHAVIOR", raising=False)
+    fields = [
+        {"name": "id", "type": "INT64"},
+        {"name": "payload", "type": "JSON"},
+        {"name": "geo", "type": "GEOGRAPHY"},
+        {"name": "payloads", "type": "JSON", "mode": "REPEATED"},
+        {"name": "geos", "type": "GEOGRAPHY", "mode": "REPEATED"},
+        {"name": "tags", "type": "STRING", "mode": "REPEATED"},
+        {
+            "name": "meta",
+            "type": "STRUCT",
+            "fields": [{"name": "k", "type": "STRING"}],
+        },
+        {"name": "ts", "type": "TIMESTAMP"},
+    ]
+
+    extracted = extract_schema_from_fields(fields)
+    assert isinstance(extracted, ExtractedSchema)
+    assert extracted.skipped_columns == ()
+    assert isinstance(extracted.bq_types, types.MappingProxyType)
+    assert extracted.polars_schema == pl.Schema(
+        {
+            "id": pl.Int64(),
+            "payload": polars_bigquery.dtypes.JSON,
+            "geo": polars_bigquery.dtypes.GEOGRAPHY,
+            "payloads": pl.Extension(JSON_EXTENSION_NAME, pl.List(pl.String())),
+            "geos": pl.Extension(
+                GEOGRAPHY_EXTENSION_NAME,
+                pl.List(pl.String()),
+                GEOGRAPHY_EXTENSION_METADATA,
+            ),
+            "tags": pl.List(pl.String()),
+            "meta": pl.Struct([pl.Field("k", pl.String())]),
+            "ts": pl.Datetime(time_unit="us", time_zone="UTC"),
+        }
+    )
+    assert dict(extracted.bq_types) == {
+        "id": BQType.INT64,
+        "payload": BQType.JSON,
+        "geo": BQType.GEOGRAPHY,
+        "payloads": BQType.ARRAY,
+        "geos": BQType.ARRAY,
+        "tags": BQType.ARRAY,
+        "meta": BQType.STRUCT,
+        "ts": BQType.TIMESTAMP,
+    }
+    with pytest.raises(TypeError):
+        extracted.bq_types["id"] = BQType.STRING  # type: ignore[index]
+
+    # Load-as-storage preserves authoritative BQType.JSON / BQType.GEOGRAPHY / ARRAY.
+    storage_extracted = extract_schema_from_fields(
+        fields,
+        extension_dtype_builder=lambda _name, storage, _meta: storage,
+    )
+    assert storage_extracted.skipped_columns == ()
+    assert storage_extracted.polars_schema["payload"] == pl.String()
+    assert storage_extracted.polars_schema["geo"] == pl.String()
+    assert storage_extracted.polars_schema["payloads"] == pl.List(pl.String())
+    assert storage_extracted.polars_schema["geos"] == pl.List(pl.String())
+    assert dict(storage_extracted.bq_types) == dict(extracted.bq_types)
+
+    with pytest.raises(UnsupportedTypeError, match="INTERVAL"):
+        extract_schema_from_fields([{"name": "dur", "type": "INTERVAL"}])
+
+    with pytest.raises(ValueError, match="duplicate column name"):
+        extract_schema_from_fields(
+            [{"name": "a", "type": "INT64"}, {"name": "a", "type": "STRING"}]
+        )

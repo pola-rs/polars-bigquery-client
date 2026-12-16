@@ -612,12 +612,14 @@ class Client:
         """
         self._ensure_open()
         table_ref = arrow_bigquery.api.resources.parse_table_id(table)
+        bq_types: Mapping[str, polars_bigquery.core.types.BQType]
         if schema is None:
             table_metadata = self._rest_client.get_table_metadata(table_ref)
             extracted = polars_bigquery.core.schema.extract_schema_metadata(
                 table_metadata
             )
             polars_schema = extracted.polars_schema
+            bq_types = extracted.bq_types
             if extracted.skipped_columns:
                 safe_table_ref = _sanitize_single_line(str(table_ref))
                 skipped_summary = _format_skipped_columns(extracted.skipped_columns)
@@ -647,6 +649,9 @@ class Client:
             schema_mode = "metadata"
         else:
             polars_schema = _normalize_schema(schema, require_non_empty=True)
+            bq_types = polars_bigquery.core.types.polars_schema_to_bq_types(
+                polars_schema
+            )
             schema_mode = "explicit"
 
         explain_detail = f"table={table_ref}, schema={schema_mode}"
@@ -657,6 +662,7 @@ class Client:
                 table_ref=table_ref,
                 schema=polars_schema,
                 maintain_order=False,
+                bq_types=bq_types,
             )
             executor = ReadApiExecutor(self._arrow_client)
 
@@ -904,8 +910,12 @@ class Client:
         if not has_non_comment_sql(raw_query):
             raise ValueError("query must be a non-empty SELECT statement")
 
+        bq_types: Mapping[str, polars_bigquery.core.types.BQType]
         if schema is not None:
             polars_schema = _normalize_schema(schema, require_non_empty=True)
+            bq_types = polars_bigquery.core.types.polars_schema_to_bq_types(
+                polars_schema
+            )
             location: Any = None
             schema_mode = "explicit"
         else:
@@ -979,9 +989,9 @@ class Client:
                 )
                 raise polars_bigquery.exceptions.BigQueryError(msg)
 
-            polars_schema = (
-                polars_bigquery.core.schema.extract_polars_schema_from_fields(fields)
-            )
+            extracted = polars_bigquery.core.schema.extract_schema_from_fields(fields)
+            polars_schema = extracted.polars_schema
+            bq_types = extracted.bq_types
             location = _dry_run_scalar(metadata, "location")
             if logger.isEnabledFor(logging.DEBUG):
                 total_bytes_processed = _dry_run_scalar(metadata, "totalBytesProcessed")
@@ -1019,6 +1029,7 @@ class Client:
             use_query_cache=use_query_cache,
             explicit_schema=schema is not None,
             maximum_bytes_billed=maximum_bytes_billed,
+            bq_types=bq_types,
         )
         executor = QueryExecutor(self._arrow_client)
         closed_event = self._closed_event

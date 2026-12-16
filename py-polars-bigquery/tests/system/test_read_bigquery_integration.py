@@ -9,6 +9,7 @@ import polars_bigquery
 import pytest
 from polars_bigquery.core.executors import QueryExecutor
 from polars_bigquery.core.plan import Filter, Project, QueryScan, Slice
+from polars_bigquery.core.types import BQType
 from polars_bigquery.exceptions import BigQueryError
 
 if sys.platform != "win32":
@@ -393,6 +394,7 @@ def test_scan_query_limit_and_executor_offset(client):
         raw_query="SELECT n FROM UNNEST(GENERATE_ARRAY(1, 10)) AS n ORDER BY n",
         columns=("n",),
         maintain_order=False,
+        bq_types={"n": BQType.INT64},
     )
     plan_slice_offset = Project(
         input=Filter(
