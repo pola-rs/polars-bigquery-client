@@ -298,6 +298,9 @@ def polars_dtype_to_bq_type(dtype: DataType | DataTypeClass) -> BQType | None:
 
 def polars_schema_to_bq_types(schema: pl.Schema) -> dict[str, BQType]:
     """Map columns of a Polars ``Schema`` to ``BQType``, omitting unmapped dtypes."""
+    if not isinstance(schema, pl.Schema):
+        msg = f"schema must be a polars.Schema, got {type(schema).__name__}."
+        raise TypeError(msg)
     bq_types: dict[str, BQType] = {}
     for name, dtype in schema.items():
         bq_type = polars_dtype_to_bq_type(dtype)

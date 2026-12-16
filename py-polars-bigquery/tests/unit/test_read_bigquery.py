@@ -3084,12 +3084,14 @@ def test_client_scan_propagates_bq_types_for_metadata_and_load_as_storage(
             pl.register_extension_type(ext_name, as_storage=True)
             registered.append(ext_name)
 
-        client = Client(quota_project_id="test-proj")
         with (
+            Client(quota_project_id="test-proj") as client,
             patch(
                 "polars_bigquery.core.bigquery_rest.get_table_metadata",
                 return_value={
-                    "schema": {"fields": fields},
+                    "schema": {
+                        "fields": [*fields, {"name": "dur", "type": "INTERVAL"}]
+                    },
                     "timePartitioning": {"type": "DAY"},
                 },
             ),
@@ -3098,60 +3100,61 @@ def test_client_scan_propagates_bq_types_for_metadata_and_load_as_storage(
                 side_effect=_record_table_scan,
             ),
         ):
-            table_lf = client.scan_table("my-project.my_dataset.tbl")
+            with pytest.warns(UnsupportedTypeWarning, match="dur"):
+                table_lf = client.scan_table("my-project.my_dataset.tbl")
 
-        assert table_lf.collect_schema() == pl.Schema(
-            {
-                "id": pl.Int64(),
-                "payload": pl.String(),
-                "geo": pl.String(),
-                "payloads": pl.List(pl.String()),
-                "_PARTITIONDATE": pl.Date(),
-                "_PARTITIONTIME": pl.Datetime("us", "UTC"),
-            }
-        )
-        assert len(captured_table_scans) == 1
-        assert dict(captured_table_scans[0].bq_types) == {
-            "id": BQType.INT64,
-            "payload": BQType.JSON,
-            "geo": BQType.GEOGRAPHY,
-            "payloads": BQType.ARRAY,
-            "_PARTITIONDATE": BQType.DATE,
-            "_PARTITIONTIME": BQType.TIMESTAMP,
-        }
-
-        import json
-
-        mock_arrow_client.read_query.return_value = pl.DataFrame(
-            {
-                "bigquerySchema": [json.dumps({"fields": fields})],
-                "statementType": ["SELECT"],
-            }
-        )
-        with patch(
-            "polars_bigquery._read_bigquery.QueryScan",
-            side_effect=_record_query_scan,
-        ):
-            query_lf = client.scan_query(
-                "SELECT id, payload, geo, payloads FROM t",
-                maintain_order=False,
+            assert table_lf.collect_schema() == pl.Schema(
+                {
+                    "id": pl.Int64(),
+                    "payload": pl.String(),
+                    "geo": pl.String(),
+                    "payloads": pl.List(pl.String()),
+                    "_PARTITIONDATE": pl.Date(),
+                    "_PARTITIONTIME": pl.Datetime("us", "UTC"),
+                }
             )
-
-        assert query_lf.collect_schema() == pl.Schema(
-            {
-                "id": pl.Int64(),
-                "payload": pl.String(),
-                "geo": pl.String(),
-                "payloads": pl.List(pl.String()),
+            assert len(captured_table_scans) == 1
+            assert dict(captured_table_scans[0].bq_types) == {
+                "id": BQType.INT64,
+                "payload": BQType.JSON,
+                "geo": BQType.GEOGRAPHY,
+                "payloads": BQType.ARRAY,
+                "_PARTITIONDATE": BQType.DATE,
+                "_PARTITIONTIME": BQType.TIMESTAMP,
             }
-        )
-        assert len(captured_query_scans) == 1
-        assert dict(captured_query_scans[0].bq_types) == {
-            "id": BQType.INT64,
-            "payload": BQType.JSON,
-            "geo": BQType.GEOGRAPHY,
-            "payloads": BQType.ARRAY,
-        }
+
+            import json
+
+            mock_arrow_client.read_query.return_value = pl.DataFrame(
+                {
+                    "bigquerySchema": [json.dumps({"fields": fields})],
+                    "statementType": ["SELECT"],
+                }
+            )
+            with patch(
+                "polars_bigquery._read_bigquery.QueryScan",
+                side_effect=_record_query_scan,
+            ):
+                query_lf = client.scan_query(
+                    "SELECT id, payload, geo, payloads FROM t",
+                    maintain_order=False,
+                )
+
+            assert query_lf.collect_schema() == pl.Schema(
+                {
+                    "id": pl.Int64(),
+                    "payload": pl.String(),
+                    "geo": pl.String(),
+                    "payloads": pl.List(pl.String()),
+                }
+            )
+            assert len(captured_query_scans) == 1
+            assert dict(captured_query_scans[0].bq_types) == {
+                "id": BQType.INT64,
+                "payload": BQType.JSON,
+                "geo": BQType.GEOGRAPHY,
+                "payloads": BQType.ARRAY,
+            }
     finally:
         for ext_name in registered:
             pl.unregister_extension_type(ext_name)
@@ -3191,8 +3194,8 @@ def test_client_scan_propagates_bq_types_for_explicit_schema(mock_arrow_client):
         "amount": BQType.NUMERIC,
     }
 
-    client = Client(quota_project_id="test-proj")
     with (
+        Client(quota_project_id="test-proj") as client,
         patch(
             "polars_bigquery._read_bigquery.TableScan",
             side_effect=_record_table_scan,
@@ -3209,7 +3212,26 @@ def test_client_scan_propagates_bq_types_for_explicit_schema(mock_arrow_client):
             maintain_order=False,
         )
 
-    assert len(captured_table_scans) == 1
+        # All-unmapped explicit schemas attach an empty bq_types mapping.
+        unmapped_schema = {"cat": pl.Categorical(), "dur": pl.Duration("us")}
+        client.scan_table("my-project.my_dataset.tbl", schema=unmapped_schema)
+        client.scan_query(
+            "SELECT cat, dur FROM t",
+            schema=unmapped_schema,
+            maintain_order=False,
+        )
+
+        # BIGNUMERIC explicit schemas fail before constructing TableScan/QueryScan.
+        with pytest.raises(UnsupportedTypeError, match="BIGNUMERIC/BIGDECIMAL"):
+            client.scan_table(
+                "my-project.my_dataset.tbl", schema={"bn": pl.Decimal(76, 38)}
+            )
+        with pytest.raises(UnsupportedTypeError, match="BIGNUMERIC/BIGDECIMAL"):
+            client.scan_query("SELECT bn FROM t", schema={"bn": pl.Decimal(76, 38)})
+
+    assert len(captured_table_scans) == 2
     assert dict(captured_table_scans[0].bq_types) == expected_bq_types
-    assert len(captured_query_scans) == 1
+    assert dict(captured_table_scans[1].bq_types) == {}
+    assert len(captured_query_scans) == 2
     assert dict(captured_query_scans[0].bq_types) == expected_bq_types
+    assert dict(captured_query_scans[1].bq_types) == {}

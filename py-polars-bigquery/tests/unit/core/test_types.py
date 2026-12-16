@@ -271,6 +271,9 @@ def test_polars_schema_to_bq_types():
             "time_col": pl.Time(),
             "timestamp_col": pl.Datetime("us", "UTC"),
             "json_col": polars_bigquery.dtypes.JSON,
+            "reg_json_col": _CustomJsonExtension.ext_from_params(
+                JSON_EXTENSION_NAME, pl.String(), None
+            ),
             "geo_col": polars_bigquery.dtypes.GEOGRAPHY,
             "list_col": pl.List(pl.Int64()),
             "json_arr": pl.Extension(JSON_EXTENSION_NAME, pl.List(pl.String())),
@@ -282,7 +285,10 @@ def test_polars_schema_to_bq_types():
             "struct_col": pl.Struct({"a": pl.Int64()}),
             # Unmapped dtypes must be omitted.
             "cat_col": pl.Categorical(),
+            "enum_col": pl.Enum(["a", "b"]),
             "dur_col": pl.Duration("us"),
+            "f16_col": pl.Float16(),
+            "arr_col": pl.Array(pl.Int64(), 2),
             "bad_dec": pl.Decimal(38, 2),
             "unknown_ext": pl.Extension("custom:unknown", pl.String()),
         }
@@ -305,6 +311,7 @@ def test_polars_schema_to_bq_types():
         "time_col": BQType.TIME,
         "timestamp_col": BQType.TIMESTAMP,
         "json_col": BQType.JSON,
+        "reg_json_col": BQType.JSON,
         "geo_col": BQType.GEOGRAPHY,
         "list_col": BQType.ARRAY,
         "json_arr": BQType.ARRAY,
@@ -312,6 +319,15 @@ def test_polars_schema_to_bq_types():
         "struct_col": BQType.STRUCT,
     }
     assert set(result.values()) == set(BQType)
+
+    for bad_schema in (
+        None,
+        [("a", pl.Int64())],
+        {"a": pl.Int64()},
+        {"ts": pl.Datetime},
+    ):
+        with pytest.raises(TypeError, match=r"schema must be a polars\.Schema"):
+            polars_schema_to_bq_types(bad_schema)  # type: ignore[arg-type]
 
 
 def test_build_extension_dtype_explicit_load_as_storage_and_env_warning(

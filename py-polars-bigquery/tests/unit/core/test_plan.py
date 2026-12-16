@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import copy
 import dataclasses
+import pickle
 import types
 
 import arrow_bigquery
@@ -11,6 +13,7 @@ import pytest
 from polars_bigquery.core.executors.base import PlanExecutor, apply_local_plan
 from polars_bigquery.core.plan import (
     _EMPTY_BQ_TYPES,
+    _MAX_UNKNOWN_COLUMNS_DISPLAY,
     Filter,
     PlanNode,
     Project,
@@ -85,7 +88,10 @@ def test_table_scan_validation_and_mutation_isolation() -> None:
         )
 
 
-def test_scan_nodes_bq_types_validation_and_freezing() -> None:
+def test_scan_nodes_bq_types_validation_and_freezing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("POLARS_VERBOSE", raising=False)
     schema = pl.Schema({"a": pl.Int64(), "b": pl.String()})
 
     for owner, factory in (
@@ -135,6 +141,34 @@ def test_scan_nodes_bq_types_validation_and_freezing() -> None:
         ):
             factory(bq_types={"z": BQType.INT64, "a": BQType.INT64, "m": BQType.STRING})
 
+        # Unknown column lists above _MAX_UNKNOWN_COLUMNS_DISPLAY are truncated unless POLARS_VERBOSE=1.
+        many_unknown = {
+            f"u{idx:02d}": BQType.INT64
+            for idx in reversed(range(_MAX_UNKNOWN_COLUMNS_DISPLAY + 2))
+        }
+        many_unknown["a"] = BQType.INT64
+        with pytest.raises(
+            ValueError,
+            match=(
+                rf"{owner}\.bq_types contains unknown column\(s\): "
+                r"\['u00', 'u01', 'u02', 'u03', 'u04'\] "
+                r"\(\.\.\. and 2 more; set POLARS_VERBOSE=1 to show all\)\."
+            ),
+        ):
+            factory(bq_types=many_unknown)
+        monkeypatch.setenv("POLARS_VERBOSE", "1")
+        try:
+            with pytest.raises(
+                ValueError,
+                match=(
+                    rf"{owner}\.bq_types contains unknown column\(s\): "
+                    r"\['u00', 'u01', 'u02', 'u03', 'u04', 'u05', 'u06'\]\."
+                ),
+            ):
+                factory(bq_types=many_unknown)
+        finally:
+            monkeypatch.delenv("POLARS_VERBOSE", raising=False)
+
         # Empty dict returns shared _EMPTY_BQ_TYPES singleton.
         empty_scan = factory(bq_types={})
         assert empty_scan.bq_types is _EMPTY_BQ_TYPES
@@ -149,6 +183,19 @@ def test_scan_nodes_bq_types_validation_and_freezing() -> None:
         assert dict(subset_scan.bq_types) == {"a": BQType.INT64}
         with pytest.raises(TypeError):
             subset_scan.bq_types["a"] = BQType.BOOL  # type: ignore[index]
+
+        # Mutating the backing dict of a caller-supplied MappingProxyType does not mutate scan.bq_types.
+        backing = {"a": BQType.INT64}
+        proxy_scan = factory(bq_types=types.MappingProxyType(backing))
+        backing["a"] = BQType.STRING
+        backing["b"] = BQType.BOOL
+        assert dict(proxy_scan.bq_types) == {"a": BQType.INT64}
+
+        # Both scan nodes are unpicklable and reject copy.deepcopy().
+        with pytest.raises(TypeError, match="cannot pickle"):
+            pickle.dumps(proxy_scan)
+        with pytest.raises(TypeError, match="cannot pickle"):
+            copy.deepcopy(proxy_scan)
 
     # Passing bq_types positionally raises TypeError on both nodes.
     with pytest.raises(TypeError):
@@ -173,6 +220,33 @@ def test_scan_nodes_bq_types_validation_and_freezing() -> None:
     )
     assert override_scan.schema["payload"] == pl.String()
     assert override_scan.bq_types["payload"] is BQType.JSON
+
+    # dataclasses.replace forwards existing bq_types; dropping a typed column requires updating bq_types.
+    tscan = TableScan(
+        table_ref=_table_id(),
+        schema=schema,
+        bq_types={"a": BQType.INT64, "b": BQType.STRING},
+    )
+    assert dataclasses.replace(tscan, maintain_order=True).maintain_order is True
+    with pytest.raises(ValueError, match=r"TableScan\.bq_types contains unknown"):
+        dataclasses.replace(tscan, schema=pl.Schema({"a": pl.Int64()}))
+    updated_tscan = dataclasses.replace(
+        tscan, schema=pl.Schema({"a": pl.Int64()}), bq_types={"a": BQType.INT64}
+    )
+    assert dict(updated_tscan.bq_types) == {"a": BQType.INT64}
+
+    qscan = QueryScan(
+        raw_query="SELECT a, b FROM t",
+        columns=("a", "b"),
+        bq_types={"a": BQType.INT64, "b": BQType.STRING},
+    )
+    assert dataclasses.replace(qscan, maintain_order=False).maintain_order is False
+    with pytest.raises(ValueError, match=r"QueryScan\.bq_types contains unknown"):
+        dataclasses.replace(qscan, columns=("a",))
+    updated_qscan = dataclasses.replace(
+        qscan, columns=("a",), bq_types={"a": BQType.INT64}
+    )
+    assert dict(updated_qscan.bq_types) == {"a": BQType.INT64}
 
 
 def test_filter_equality_and_unhashable() -> None:

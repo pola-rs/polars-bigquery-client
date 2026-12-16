@@ -52,7 +52,7 @@ class SkippedColumn:
     path: str
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class ExtractedSchema:
     """Result of extracting a Polars schema, skipped columns, and BigQuery types."""
 
@@ -430,7 +430,7 @@ def extract_schema_metadata(
     *,
     extension_dtype_builder: ExtensionDtypeBuilder = build_extension_dtype,
 ) -> ExtractedSchema:
-    """Extract a Polars schema and skipped columns from BigQuery REST metadata.
+    """Extract a Polars schema, skipped columns, and BigQuery types from BigQuery REST metadata.
 
     Pure given a deterministic `extension_dtype_builder`; the default
     `build_extension_dtype` consults Polars' global extension registry and

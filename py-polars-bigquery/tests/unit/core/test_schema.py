@@ -930,6 +930,9 @@ def test_extract_schema_metadata_ingestion_time_partition_bq_types():
 
 
 def test_extract_schema_from_fields_bq_types_and_validation(monkeypatch):
+    import polars_bigquery.core.types as types_mod
+
+    monkeypatch.setattr(types_mod, "_INITIAL_UNKNOWN_EXTENSION_BEHAVIOR", None)
     monkeypatch.delenv("POLARS_UNKNOWN_EXTENSION_TYPE_BEHAVIOR", raising=False)
     fields = [
         {"name": "id", "type": "INT64"},
