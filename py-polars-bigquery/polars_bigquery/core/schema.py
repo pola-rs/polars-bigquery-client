@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import types
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
@@ -28,6 +29,7 @@ from polars_bigquery.core.types import (
     GEOGRAPHY_EXTENSION_METADATA,
     GEOGRAPHY_EXTENSION_NAME,
     JSON_EXTENSION_NAME,
+    BQType,
     build_extension_dtype,
 )
 
@@ -50,12 +52,13 @@ class SkippedColumn:
     path: str
 
 
-@dataclasses.dataclass(frozen=True)
+@dataclasses.dataclass(frozen=True, slots=True)
 class ExtractedSchema:
-    """Result of extracting a Polars schema and skipped columns from table metadata."""
+    """Result of extracting a Polars schema, skipped columns, and BigQuery types."""
 
     polars_schema: pl.Schema
     skipped_columns: tuple[SkippedColumn, ...]
+    bq_types: Mapping[str, BQType]
 
 
 _UnsupportedKind = Literal[
@@ -84,6 +87,7 @@ class _ExtensionTypeSpec:
 
     extension_name: str
     metadata: str | None
+    bq_type: BQType
 
 
 def _format_bignumeric_message(target: str) -> str:
@@ -130,40 +134,48 @@ def _format_unsupported_field_error(top_col_name: str, field: _UnsupportedField)
 
 
 # Mapping of casefolded BigQuery REST scalar type names (and legacy SQL aliases)
-# to Polars dtype factories so every lookup produces a fresh `DataType` instance.
+# to `(BQType, dtype_factory)` pairs so every lookup produces a fresh `DataType`
+# instance and keeps Polars and BigQuery type mappings in sync.
 # https://cloud.google.com/bigquery/docs/data-types
-_SCALAR_TYPE_MAP: dict[str, Callable[[], DataType]] = {
-    "bool": Boolean,
-    "boolean": Boolean,
-    "bytes": Binary,
-    "date": Date,
+_SCALAR_TYPE_MAP: dict[str, tuple[BQType, Callable[[], DataType]]] = {
+    "bool": (BQType.BOOL, Boolean),
+    "boolean": (BQType.BOOL, Boolean),
+    "bytes": (BQType.BYTES, Binary),
+    "date": (BQType.DATE, Date),
     # In BigQuery DATETIME is naive (no associated timezone) and TIMESTAMP is UTC.
     # https://stackoverflow.com/a/47724366/101923
-    "datetime": lambda: Datetime(time_unit="us"),
-    "float": Float64,
-    "float64": Float64,
-    "integer": Int64,
-    "int64": Int64,
+    "datetime": (BQType.DATETIME, lambda: Datetime(time_unit="us")),
+    "float": (BQType.FLOAT64, Float64),
+    "float64": (BQType.FLOAT64, Float64),
+    "integer": (BQType.INT64, Int64),
+    "int64": (BQType.INT64, Int64),
     # BigQuery NUMERIC type has precision 38 and scale 9.
     # https://cloud.google.com/bigquery/docs/reference/standard-sql/data-types#decimal_types
-    "numeric": lambda: Decimal(
-        precision=BQ_NUMERIC_MAX_PRECISION, scale=BQ_NUMERIC_MAX_SCALE
+    "numeric": (
+        BQType.NUMERIC,
+        lambda: Decimal(precision=BQ_NUMERIC_MAX_PRECISION, scale=BQ_NUMERIC_MAX_SCALE),
     ),
-    "decimal": lambda: Decimal(
-        precision=BQ_NUMERIC_MAX_PRECISION, scale=BQ_NUMERIC_MAX_SCALE
+    "decimal": (
+        BQType.NUMERIC,
+        lambda: Decimal(precision=BQ_NUMERIC_MAX_PRECISION, scale=BQ_NUMERIC_MAX_SCALE),
     ),
-    "string": String,
-    "time": Time,
+    "string": (BQType.STRING, String),
+    "time": (BQType.TIME, Time),
 }
 
 # BigQuery Arrow extension types. For `mode="REPEATED"` (`ARRAY<JSON>` /
 # `ARRAY<GEOGRAPHY>`), BigQuery attaches `ARROW:extension:name` to the outer
 # `List(String())` field rather than the inner `String()` element.
 _EXTENSION_TYPE_MAP: dict[str, _ExtensionTypeSpec] = {
-    "json": _ExtensionTypeSpec(extension_name=JSON_EXTENSION_NAME, metadata=None),
+    "json": _ExtensionTypeSpec(
+        extension_name=JSON_EXTENSION_NAME,
+        metadata=None,
+        bq_type=BQType.JSON,
+    ),
     "geography": _ExtensionTypeSpec(
         extension_name=GEOGRAPHY_EXTENSION_NAME,
         metadata=GEOGRAPHY_EXTENSION_METADATA,
+        bq_type=BQType.GEOGRAPHY,
     ),
 }
 
@@ -222,14 +234,15 @@ def _extract_struct_dtype(
             continue
         seen_names.add(sub_name)
         sub_path = f"{path}.{sub_name}" if sub_name else f"{path}[{idx}]"
-        sub_dtype = _extract_field_dtype(
+        sub_result = _extract_field_dtype(
             subfield,
             path=sub_path,
             depth=depth + 1,
             extension_dtype_builder=extension_dtype_builder,
         )
-        if isinstance(sub_dtype, _UnsupportedField):
-            return sub_dtype
+        if isinstance(sub_result, _UnsupportedField):
+            return sub_result
+        sub_dtype, _ = sub_result
         polars_fields.append(Field(sub_name, sub_dtype))
 
     if dup_names:
@@ -254,14 +267,14 @@ def _extract_field_dtype(
     path: str,
     depth: int = 0,
     extension_dtype_builder: ExtensionDtypeBuilder = build_extension_dtype,
-) -> DataType | _UnsupportedField:
-    """Convert a BigQuery REST `TableFieldSchema` dict into a Polars `DataType`.
+) -> tuple[DataType, BQType] | _UnsupportedField:
+    """Convert a BigQuery REST `TableFieldSchema` dict into `(DataType, BQType)`.
 
     Returns `_UnsupportedField` when the field (or a nested subfield) uses a
     BigQuery type or mode that cannot be represented over Arrow C Data
     Interface / Polars. Callers translate that sentinel at the top-level
     boundary: `extract_schema_metadata()` skips the column with a warning, while
-    `extract_polars_schema_from_fields()` raises `UnsupportedTypeError`.
+    `extract_schema_from_fields()` raises `UnsupportedTypeError`.
 
     Note: the REST API uses Legacy SQL data type names, but user-entered schemas
     may include the newer aliases (https://cloud.google.com/bigquery/docs/data-types).
@@ -292,35 +305,43 @@ def _extract_field_dtype(
     if mode == "repeated":
         ext_spec = _EXTENSION_TYPE_MAP.get(type_)
         if ext_spec is not None:
-            return extension_dtype_builder(
-                ext_spec.extension_name,
-                List(String()),
-                ext_spec.metadata,
+            return (
+                extension_dtype_builder(
+                    ext_spec.extension_name,
+                    List(String()),
+                    ext_spec.metadata,
+                ),
+                BQType.ARRAY,
             )
-        inner_type = _extract_field_dtype(
+        inner_result = _extract_field_dtype(
             {**field, "mode": "NULLABLE"},
             path=path,
             depth=depth + 1,
             extension_dtype_builder=extension_dtype_builder,
         )
-        if isinstance(inner_type, _UnsupportedField):
-            return inner_type
-        return List(inner_type)
+        if isinstance(inner_result, _UnsupportedField):
+            return inner_result
+        inner_dtype, _ = inner_result
+        return (List(inner_dtype), BQType.ARRAY)
 
-    if (dtype_factory := _SCALAR_TYPE_MAP.get(type_)) is not None:
-        return dtype_factory()
+    if (scalar_entry := _SCALAR_TYPE_MAP.get(type_)) is not None:
+        bq_type, dtype_factory = scalar_entry
+        return (dtype_factory(), bq_type)
 
     if (ext_spec := _EXTENSION_TYPE_MAP.get(type_)) is not None:
-        return extension_dtype_builder(
-            ext_spec.extension_name,
-            String(),
-            ext_spec.metadata,
+        return (
+            extension_dtype_builder(
+                ext_spec.extension_name,
+                String(),
+                ext_spec.metadata,
+            ),
+            ext_spec.bq_type,
         )
 
     if type_ == "timestamp":
         precision = field.get("timestampPrecision")
         if _is_supported_timestamp_precision(precision):
-            return Datetime(time_unit="us", time_zone="UTC")
+            return (Datetime(time_unit="us", time_zone="UTC"), BQType.TIMESTAMP)
         return _UnsupportedField(
             kind="timestamp_precision",
             reason=f"TIMESTAMP(precision={precision!r})",
@@ -328,12 +349,15 @@ def _extract_field_dtype(
         )
 
     if type_ in ("record", "struct"):
-        return _extract_struct_dtype(
+        struct_result = _extract_struct_dtype(
             field,
             path=path,
             depth=depth,
             extension_dtype_builder=extension_dtype_builder,
         )
+        if isinstance(struct_result, _UnsupportedField):
+            return struct_result
+        return (struct_result, BQType.STRUCT)
 
     if (unsupported := _UNSUPPORTED_TYPE_MAP.get(type_)) is not None:
         kind, skip_reason = unsupported
@@ -352,12 +376,12 @@ def _extract_field_dtype(
     )
 
 
-def extract_polars_schema_from_fields(
+def extract_schema_from_fields(
     fields: Sequence[Mapping[str, Any]],
     *,
     extension_dtype_builder: ExtensionDtypeBuilder = build_extension_dtype,
-) -> pl.Schema:
-    """Convert BigQuery `TableFieldSchema` entries into a Polars schema.
+) -> ExtractedSchema:
+    """Convert BigQuery `TableFieldSchema` entries into an `ExtractedSchema`.
 
     Strictly validates every entry (no column skipping) for use with
     `scan_query` dry-run schema discovery. Raises `UnsupportedTypeError` when
@@ -366,6 +390,7 @@ def extract_polars_schema_from_fields(
     See: https://docs.cloud.google.com/bigquery/docs/reference/rest/v2/tables#TableFieldSchema
     """
     pl_schema: dict[str, DataType] = {}
+    bq_types: dict[str, BQType] = {}
     duplicates: list[str] = []
     seen_duplicates: set[str] = set()
     for field in fields:
@@ -384,14 +409,20 @@ def extract_polars_schema_from_fields(
             raise polars_bigquery.exceptions.UnsupportedTypeError(
                 _format_unsupported_field_error(name, result)
             )
-        pl_schema[name] = result
+        dtype, bq_type = result
+        pl_schema[name] = dtype
+        bq_types[name] = bq_type
 
     if duplicates:
         dup_list = ", ".join(repr(name) for name in duplicates)
         msg = f"BigQuery schema contains duplicate column name(s): {dup_list}."
         raise ValueError(msg)
 
-    return pl.Schema(pl_schema)
+    return ExtractedSchema(
+        polars_schema=pl.Schema(pl_schema),
+        skipped_columns=(),
+        bq_types=types.MappingProxyType(bq_types),
+    )
 
 
 def extract_schema_metadata(
@@ -399,7 +430,7 @@ def extract_schema_metadata(
     *,
     extension_dtype_builder: ExtensionDtypeBuilder = build_extension_dtype,
 ) -> ExtractedSchema:
-    """Extract a Polars schema and skipped columns from BigQuery REST metadata.
+    """Extract a Polars schema, skipped columns, and BigQuery types from BigQuery REST metadata.
 
     Pure given a deterministic `extension_dtype_builder`; the default
     `build_extension_dtype` consults Polars' global extension registry and
@@ -443,6 +474,7 @@ def extract_schema_metadata(
             fields = raw_fields
 
     pl_schema: dict[str, DataType] = {}
+    bq_types: dict[str, BQType] = {}
     seen_names: set[str] = set()
     skipped_columns: list[SkippedColumn] = []
 
@@ -461,7 +493,9 @@ def extract_schema_metadata(
                 SkippedColumn(name=name, reason=result.reason, path=result.path)
             )
             continue
-        pl_schema[name] = result
+        dtype, bq_type = result
+        pl_schema[name] = dtype
+        bq_types[name] = bq_type
 
     # For ingestion-time partitioned tables with at least one physical field,
     # append partition pseudo-columns. Schemaless (0-column) partitioned tables
@@ -483,12 +517,15 @@ def extract_schema_metadata(
             is_daily = not raw_part_type or raw_part_type.casefold() == "day"
             if is_daily and "_partitiondate" not in seen_names:
                 pl_schema["_PARTITIONDATE"] = Date()
+                bq_types["_PARTITIONDATE"] = BQType.DATE
                 seen_names.add("_partitiondate")
             if "_partitiontime" not in seen_names:
                 pl_schema["_PARTITIONTIME"] = Datetime(time_unit="us", time_zone="UTC")
+                bq_types["_PARTITIONTIME"] = BQType.TIMESTAMP
                 seen_names.add("_partitiontime")
 
     return ExtractedSchema(
         polars_schema=pl.Schema(pl_schema),
         skipped_columns=tuple(skipped_columns),
+        bq_types=types.MappingProxyType(bq_types),
     )

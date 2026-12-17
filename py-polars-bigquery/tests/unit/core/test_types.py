@@ -12,8 +12,8 @@ from polars_bigquery.core.types import (
     build_extension_dtype,
     column_width_rank,
     has_bignumeric_dtype,
-    polars_datetime_time_unit,
     polars_dtype_to_bq_type,
+    polars_schema_to_bq_types,
 )
 from polars_bigquery.exceptions import UnsupportedTypeWarning
 
@@ -251,14 +251,83 @@ def test_polars_dtype_to_bq_type_decimal_integer_digit_bounds(dtype, expected):
     assert polars_dtype_to_bq_type(dtype) is expected
 
 
-def test_polars_decimal_supports_one():
-    from polars_bigquery.core.types import polars_decimal_supports_one
+def test_polars_schema_to_bq_types():
+    assert polars_schema_to_bq_types(pl.Schema()) == {}
 
-    assert polars_decimal_supports_one(pl.Decimal(3, 3)) is False
-    assert polars_decimal_supports_one(pl.Decimal(9, 9)) is False
-    assert polars_decimal_supports_one(pl.Decimal(4, 3)) is True
-    assert polars_decimal_supports_one(pl.Decimal(38, 9)) is True
-    assert polars_decimal_supports_one(pl.Int64()) is True
+    schema = pl.Schema(
+        {
+            "bool_col": pl.Boolean(),
+            "int_col": pl.Int64(),
+            "int8_col": pl.Int8(),
+            "uint64_col": pl.UInt64(),
+            "float_col": pl.Float64(),
+            "float32_col": pl.Float32(),
+            "numeric_col": pl.Decimal(38, 9),
+            "numeric_small": pl.Decimal(9, 9),
+            "string_col": pl.String(),
+            "bytes_col": pl.Binary(),
+            "date_col": pl.Date(),
+            "datetime_col": pl.Datetime("us"),
+            "time_col": pl.Time(),
+            "timestamp_col": pl.Datetime("us", "UTC"),
+            "json_col": polars_bigquery.dtypes.JSON,
+            "reg_json_col": _CustomJsonExtension.ext_from_params(
+                JSON_EXTENSION_NAME, pl.String(), None
+            ),
+            "geo_col": polars_bigquery.dtypes.GEOGRAPHY,
+            "list_col": pl.List(pl.Int64()),
+            "json_arr": pl.Extension(JSON_EXTENSION_NAME, pl.List(pl.String())),
+            "geo_arr": pl.Extension(
+                GEOGRAPHY_EXTENSION_NAME,
+                pl.List(pl.String()),
+                GEOGRAPHY_EXTENSION_METADATA,
+            ),
+            "struct_col": pl.Struct({"a": pl.Int64()}),
+            # Unmapped dtypes must be omitted.
+            "cat_col": pl.Categorical(),
+            "enum_col": pl.Enum(["a", "b"]),
+            "dur_col": pl.Duration("us"),
+            "f16_col": pl.Float16(),
+            "arr_col": pl.Array(pl.Int64(), 2),
+            "bad_dec": pl.Decimal(38, 2),
+            "unknown_ext": pl.Extension("custom:unknown", pl.String()),
+        }
+    )
+    result = polars_schema_to_bq_types(schema)
+    assert type(result) is dict
+    assert result == {
+        "bool_col": BQType.BOOL,
+        "int_col": BQType.INT64,
+        "int8_col": BQType.INT64,
+        "uint64_col": BQType.INT64,
+        "float_col": BQType.FLOAT64,
+        "float32_col": BQType.FLOAT64,
+        "numeric_col": BQType.NUMERIC,
+        "numeric_small": BQType.NUMERIC,
+        "string_col": BQType.STRING,
+        "bytes_col": BQType.BYTES,
+        "date_col": BQType.DATE,
+        "datetime_col": BQType.DATETIME,
+        "time_col": BQType.TIME,
+        "timestamp_col": BQType.TIMESTAMP,
+        "json_col": BQType.JSON,
+        "reg_json_col": BQType.JSON,
+        "geo_col": BQType.GEOGRAPHY,
+        "list_col": BQType.ARRAY,
+        "json_arr": BQType.ARRAY,
+        "geo_arr": BQType.ARRAY,
+        "struct_col": BQType.STRUCT,
+    }
+    assert set(result.values()) == set(BQType)
+
+    for bad_schema in (
+        None,
+        [("a", pl.Int64())],
+        {"a": pl.Int64()},
+        {"ts": pl.Datetime},
+    ):
+        with pytest.raises(TypeError, match=r"schema must be a polars\.Schema"):
+            polars_schema_to_bq_types(bad_schema)  # type: ignore[arg-type]
 
 
 def test_build_extension_dtype_explicit_load_as_storage_and_env_warning(
@@ -424,24 +493,6 @@ assert roundtrip.schema == expected_schema, (roundtrip.schema, expected_schema)
     assert res_drift.returncode == 0, (
         f"stdout={res_drift.stdout}\nstderr={res_drift.stderr}"
     )
-
-
-@pytest.mark.parametrize(
-    ("dtype", "expected"),
-    [
-        (pl.Datetime, "us"),
-        (pl.Datetime("ms"), "ms"),
-        (pl.Datetime("us", "UTC"), "us"),
-        (pl.Datetime("ns"), "ns"),
-        (pl.Date, None),
-        (pl.Date(), None),
-        (pl.Int64, None),
-        (pl.Int64(), None),
-        (pl.Time(), None),
-    ],
-)
-def test_polars_datetime_time_unit(dtype, expected):
-    assert polars_datetime_time_unit(dtype) == expected
 
 
 @pytest.mark.parametrize(
@@ -707,12 +758,7 @@ def test_has_bignumeric_dtype_nested():
         assert has_bignumeric_dtype(pl.Map(pl.String(), pl.Int64())) is False
 
 
-def test_column_width_rank_unparameterized_decimal_and_bq_type_override():
+def test_column_width_rank_unparameterized_decimal():
     unparam_decimal = pl.Decimal(38, 9)
     unparam_decimal.precision = None  # type: ignore[misc]
     assert column_width_rank(unparam_decimal) == 7
-
-    # When authoritative bq_type is passed, it overrides dtype inference.
-    assert column_width_rank(pl.String(), bq_type=BQType.ARRAY) == 6
-    assert column_width_rank(pl.String(), bq_type=BQType.BOOL) == 1
-    assert column_width_rank(pl.Int64(), bq_type=BQType.STRUCT) == 6

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from unittest.mock import MagicMock, patch
 
 import arrow_bigquery
@@ -25,6 +26,7 @@ from polars_bigquery.core.plan import (
     build_io_source_plan,
     decompose_linear_plan,
 )
+from polars_bigquery.core.types import BQType
 from polars_expressions_testing import unsupported
 
 
@@ -36,6 +38,7 @@ def _scan(
     explicit_schema: bool = False,
     compression: str = "lz4frame",
     use_query_cache: bool | None = None,
+    bq_types: Mapping[str, BQType] | None = None,
 ) -> QueryScan:
     return QueryScan(
         raw_query=sql,
@@ -44,6 +47,9 @@ def _scan(
         arrow_buffer_compression=compression,  # type: ignore[arg-type]
         use_query_cache=use_query_cache,
         explicit_schema=explicit_schema,
+        bq_types=(
+            {col: BQType.INT64 for col in columns} if bq_types is None else bq_types
+        ),
     )
 
 
@@ -51,6 +57,7 @@ def test_compile_query_plan_rejects_non_query_scan_leaf() -> None:
     table_scan = TableScan(
         table_ref=arrow_bigquery.BigQueryTableId("p", "d", "t"),
         schema=pl.Schema({"a": pl.Int64()}),
+        bq_types={},
     )
     with pytest.raises(TypeError, match="expects a QueryScan leaf, got TableScan"):
         compile_query_plan(table_scan)
@@ -972,6 +979,7 @@ def test_query_executor_handles_huge_slice() -> None:
         raw_query="SELECT a FROM t",
         columns=("a",),
         maintain_order=False,
+        bq_types={},
     )
     plan = Slice(input=scan, offset=0, length=(1 << 64) - 1)
     executor = QueryExecutor(mock_arrow_client)
@@ -1000,6 +1008,7 @@ def test_query_executor_forwards_maximum_bytes_billed(caplog) -> None:
         columns=("a",),
         maintain_order=False,
         maximum_bytes_billed=10_000_000,
+        bq_types={},
     )
     executor = QueryExecutor(mock_arrow_client)
     with (

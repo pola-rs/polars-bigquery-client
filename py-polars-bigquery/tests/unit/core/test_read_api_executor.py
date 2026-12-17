@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from unittest.mock import MagicMock, patch
 
 import arrow_bigquery
@@ -20,6 +21,7 @@ from polars_bigquery.core.plan import (
     TableScan,
     decompose_linear_plan,
 )
+from polars_bigquery.core.types import BQType, polars_schema_to_bq_types
 
 
 def _table_id() -> arrow_bigquery.BigQueryTableId:
@@ -30,16 +32,19 @@ def _tscan(
     schema: dict[str, pl.DataType] | pl.Schema,
     *,
     maintain_order: bool = False,
+    bq_types: Mapping[str, BQType] | None = None,
 ) -> TableScan:
+    pl_schema = pl.Schema(schema)
     return TableScan(
         table_ref=_table_id(),
-        schema=pl.Schema(schema),
+        schema=pl_schema,
         maintain_order=maintain_order,
+        bq_types=polars_schema_to_bq_types(pl_schema) if bq_types is None else bq_types,
     )
 
 
 def test_compile_read_api_plan_rejects_non_table_scan_leaf() -> None:
-    qscan = QueryScan(raw_query="SELECT a FROM t", columns=("a",))
+    qscan = QueryScan(raw_query="SELECT a FROM t", columns=("a",), bq_types={})
     with pytest.raises(TypeError, match="expects a TableScan leaf, got QueryScan"):
         compile_read_api_plan(qscan)
 

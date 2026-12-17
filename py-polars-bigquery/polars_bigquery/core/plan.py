@@ -4,14 +4,64 @@ from __future__ import annotations
 
 import abc
 import dataclasses
-from collections.abc import Sequence
+import os
+import types
+from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from typing import Literal
 
 import arrow_bigquery
 import polars as pl
 
+from polars_bigquery.core.types import BQType
+
 ArrowBufferCompression = Literal["lz4frame", "zstd", "unspecified"]
 MAX_BIGQUERY_INT64 = (1 << 63) - 1
+_EMPTY_BQ_TYPES: Mapping[str, BQType] = types.MappingProxyType({})
+_MAX_UNKNOWN_COLUMNS_DISPLAY = 5
+
+
+def _freeze_and_validate_bq_types(
+    value: object,
+    valid_columns: AbstractSet[str],
+    owner: str,
+) -> Mapping[str, BQType]:
+    """Validate and defensively freeze a scan node's `bq_types` mapping."""
+    if not isinstance(value, Mapping):
+        msg = f"{owner}.bq_types must be a Mapping[str, BQType], got {type(value).__name__}."
+        raise TypeError(msg)
+    copied: dict[str, BQType] = {}
+    unknown: list[str] = []
+    for col, bq_type in value.items():
+        if not isinstance(col, str):
+            msg = f"{owner}.bq_types keys must be str, got {type(col).__name__}."
+            raise TypeError(msg)
+        if not isinstance(bq_type, BQType):
+            msg = (
+                f"{owner}.bq_types values must be BQType, "
+                f"got {type(bq_type).__name__} for column {col!r}."
+            )
+            raise TypeError(msg)
+        if col not in valid_columns:
+            unknown.append(col)
+        elif not unknown:
+            copied[col] = bq_type
+    if unknown:
+        sorted_unknown = sorted(unknown)
+        if (
+            len(sorted_unknown) > _MAX_UNKNOWN_COLUMNS_DISPLAY
+            and os.environ.get("POLARS_VERBOSE") != "1"
+        ):
+            displayed = sorted_unknown[:_MAX_UNKNOWN_COLUMNS_DISPLAY]
+            remaining = len(sorted_unknown) - _MAX_UNKNOWN_COLUMNS_DISPLAY
+            msg = (
+                f"{owner}.bq_types contains unknown column(s): {displayed!r} "
+                f"(... and {remaining} more; set POLARS_VERBOSE=1 to show all)."
+            )
+        else:
+            msg = f"{owner}.bq_types contains unknown column(s): {sorted_unknown!r}."
+        raise ValueError(msg)
+    return _EMPTY_BQ_TYPES if not copied else types.MappingProxyType(copied)
 
 
 def validate_maximum_bytes_billed(value: object) -> int | None:
@@ -36,13 +86,22 @@ def validate_maximum_bytes_billed(value: object) -> int | None:
     return value
 
 
+# TODO(tswast): Consider migrating `TableScan` and `QueryScan` off `@dataclass`
+# to plain slotted immutable classes (and dropping `@dataclass` on `PlanNode`
+# so subclasses do not inherit `_FIELDS`) so `dataclasses.replace` /
+# `copy.replace` cannot bypass coupled-field invariants (`schema`/`bq_types`,
+# `raw_query`/`columns`/`bq_types`). Overriding `__replace__` on a dataclass
+# only intercepts `copy.replace` (Python 3.13+) and is bypassed by
+# `dataclasses.replace`.
 @dataclasses.dataclass(frozen=True, slots=True)
 class PlanNode(abc.ABC):
     """Base class for all logical BigQuery scan plan nodes.
 
-    Note that `PlanNode` instances containing mutable or expression Polars
-    objects (`pl.Schema` in `TableScan` or `pl.Expr` in `Filter`, and any
-    enclosing tree) are unhashable.
+    Note that `PlanNode` instances containing unhashable fields (`bq_types`
+    `MappingProxyType` in `QueryScan`, `pl.Schema` and `bq_types` in
+    `TableScan`, or `pl.Expr` in `Filter`, and any enclosing tree) are
+    unhashable. `QueryScan` and `TableScan` are also unpicklable and do not
+    support `copy.deepcopy()`.
     """
 
     @abc.abstractmethod
@@ -52,7 +111,14 @@ class PlanNode(abc.ABC):
 
 @dataclasses.dataclass(frozen=True, slots=True)
 class QueryScan(PlanNode):
-    """Leaf plan node representing a GoogleSQL `SELECT` query scan."""
+    """Leaf plan node representing a GoogleSQL `SELECT` query scan.
+
+    Instances are unhashable, unpicklable, and do not support `copy.deepcopy()`
+    because `bq_types` is stored as a `types.MappingProxyType` (consistent with
+    `TableScan` and `Filter`). Callers using `dataclasses.replace` (or
+    `copy.replace`) with updated `columns` or `raw_query` must also pass
+    updated `bq_types=`.
+    """
 
     raw_query: str
     columns: tuple[str, ...]
@@ -61,15 +127,22 @@ class QueryScan(PlanNode):
     use_query_cache: bool | None = None
     explicit_schema: bool = False
     maximum_bytes_billed: int | None = None
+    bq_types: Mapping[str, BQType] = dataclasses.field(kw_only=True)
 
     def __post_init__(self) -> None:
         if len(self.columns) == 0:
             msg = "QueryScan requires at least one column."
             raise ValueError(msg)
-        if len(set(self.columns)) != len(self.columns):
+        column_set = set(self.columns)
+        if len(column_set) != len(self.columns):
             msg = "QueryScan columns must be unique."
             raise ValueError(msg)
         validate_maximum_bytes_billed(self.maximum_bytes_billed)
+        object.__setattr__(
+            self,
+            "bq_types",
+            _freeze_and_validate_bq_types(self.bq_types, column_set, "QueryScan"),
+        )
 
     def children(self) -> tuple[PlanNode, ...]:
         return ()
@@ -79,12 +152,17 @@ class QueryScan(PlanNode):
 class TableScan(PlanNode):
     """Leaf plan node representing a BigQuery Storage Read API table scan.
 
-    Instances are unhashable because `pl.Schema` inherits from `OrderedDict`.
+    Instances are unhashable, unpicklable, and do not support `copy.deepcopy()`
+    because `pl.Schema` inherits from `OrderedDict`, `table_ref` is an
+    unpicklable Rust `BigQueryTableId`, and `bq_types` is stored as a
+    `types.MappingProxyType`. Callers using `dataclasses.replace` (or
+    `copy.replace`) with `schema=new_schema` must also pass updated `bq_types=`.
     """
 
     table_ref: arrow_bigquery.BigQueryTableId
     schema: pl.Schema
     maintain_order: bool = False
+    bq_types: Mapping[str, BQType] = dataclasses.field(kw_only=True)
 
     def __post_init__(self) -> None:
         # Copy the caller-provided schema via pl.Schema(...) so external
@@ -95,6 +173,13 @@ class TableScan(PlanNode):
             msg = "TableScan requires a non-empty schema."
             raise ValueError(msg)
         object.__setattr__(self, "schema", copied_schema)
+        object.__setattr__(
+            self,
+            "bq_types",
+            _freeze_and_validate_bq_types(
+                self.bq_types, copied_schema.keys(), "TableScan"
+            ),
+        )
 
     @property
     def columns(self) -> tuple[str, ...]:

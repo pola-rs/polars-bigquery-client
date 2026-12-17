@@ -108,48 +108,31 @@ def _validate_optional_bool(value: Any, name: str) -> bool | None:
     return value
 
 
-def _normalize_schema(
-    schema: pl.Schema | Mapping[str, DataType | DataTypeClass],
-    *,
-    require_non_empty: bool = False,
-) -> pl.Schema:
-    polars_schema = pl.Schema(schema)
-    if require_non_empty and len(polars_schema) == 0:
-        msg = "schema must contain at least one column"
-        raise ValueError(msg)
-    return polars_schema
-
-
 def _dry_run_scalar(metadata: pl.DataFrame, column: str) -> Any:
     if column not in metadata.columns or metadata.height == 0:
         return None
     return metadata[column][0]
 
 
-def _extract_bignumeric_columns(schema: pl.Schema) -> list[str]:
-    return [
+def _resolve_explicit_schema(
+    schema: pl.Schema | Mapping[str, DataType | DataTypeClass],
+) -> tuple[pl.Schema, dict[str, polars_bigquery.core.types.BQType]]:
+    """Normalize a non-empty explicit schema, reject `BIGNUMERIC`, and derive `bq_types`."""
+    polars_schema = pl.Schema(schema)
+    if len(polars_schema) == 0:
+        msg = "schema must contain at least one column"
+        raise ValueError(msg)
+    bignum_cols = [
         name
-        for name, dtype in schema.items()
+        for name, dtype in polars_schema.items()
         if polars_bigquery.core.types.has_bignumeric_dtype(dtype)
     ]
-
-
-def _register_io_source_safe(
-    *,
-    io_source: Any,
-    schema: pl.Schema,
-    explain_name: str,
-    explain_detail: str,
-) -> pl.LazyFrame:
-    bignum_cols = _extract_bignumeric_columns(schema)
     if bignum_cols:
         msg = polars_bigquery.core.schema.format_bignumeric_error(bignum_cols)
         raise polars_bigquery.exceptions.UnsupportedTypeError(msg)
-    return polars.io.plugins.register_io_source(
-        io_source=io_source,
-        schema=schema,
-        explain_name=explain_name,
-        explain_detail=explain_detail,
+    return (
+        polars_schema,
+        polars_bigquery.core.types.polars_schema_to_bq_types(polars_schema),
     )
 
 
@@ -612,12 +595,14 @@ class Client:
         """
         self._ensure_open()
         table_ref = arrow_bigquery.api.resources.parse_table_id(table)
+        bq_types: Mapping[str, polars_bigquery.core.types.BQType]
         if schema is None:
             table_metadata = self._rest_client.get_table_metadata(table_ref)
             extracted = polars_bigquery.core.schema.extract_schema_metadata(
                 table_metadata
             )
             polars_schema = extracted.polars_schema
+            bq_types = extracted.bq_types
             if extracted.skipped_columns:
                 safe_table_ref = _sanitize_single_line(str(table_ref))
                 skipped_summary = _format_skipped_columns(extracted.skipped_columns)
@@ -646,7 +631,7 @@ class Client:
                 )
             schema_mode = "metadata"
         else:
-            polars_schema = _normalize_schema(schema, require_non_empty=True)
+            polars_schema, bq_types = _resolve_explicit_schema(schema)
             schema_mode = "explicit"
 
         explain_detail = f"table={table_ref}, schema={schema_mode}"
@@ -657,6 +642,7 @@ class Client:
                 table_ref=table_ref,
                 schema=polars_schema,
                 maintain_order=False,
+                bq_types=bq_types,
             )
             executor = ReadApiExecutor(self._arrow_client)
 
@@ -690,7 +676,7 @@ class Client:
             )
             return executor.execute(plan, batch_size=batch_size)
 
-        return _register_io_source_safe(
+        return polars.io.plugins.register_io_source(
             io_source=source_generator,
             schema=polars_schema,
             explain_name="BIGQUERY_TABLE",
@@ -904,8 +890,9 @@ class Client:
         if not has_non_comment_sql(raw_query):
             raise ValueError("query must be a non-empty SELECT statement")
 
+        bq_types: Mapping[str, polars_bigquery.core.types.BQType]
         if schema is not None:
-            polars_schema = _normalize_schema(schema, require_non_empty=True)
+            polars_schema, bq_types = _resolve_explicit_schema(schema)
             location: Any = None
             schema_mode = "explicit"
         else:
@@ -979,9 +966,9 @@ class Client:
                 )
                 raise polars_bigquery.exceptions.BigQueryError(msg)
 
-            polars_schema = (
-                polars_bigquery.core.schema.extract_polars_schema_from_fields(fields)
-            )
+            extracted = polars_bigquery.core.schema.extract_schema_from_fields(fields)
+            polars_schema = extracted.polars_schema
+            bq_types = extracted.bq_types
             location = _dry_run_scalar(metadata, "location")
             if logger.isEnabledFor(logging.DEBUG):
                 total_bytes_processed = _dry_run_scalar(metadata, "totalBytesProcessed")
@@ -1019,6 +1006,7 @@ class Client:
             use_query_cache=use_query_cache,
             explicit_schema=schema is not None,
             maximum_bytes_billed=maximum_bytes_billed,
+            bq_types=bq_types,
         )
         executor = QueryExecutor(self._arrow_client)
         closed_event = self._closed_event
@@ -1040,7 +1028,7 @@ class Client:
             )
             return executor.execute(plan, batch_size=batch_size)
 
-        return _register_io_source_safe(
+        return polars.io.plugins.register_io_source(
             io_source=source_generator,
             schema=polars_schema,
             explain_name="BIGQUERY_QUERY",
