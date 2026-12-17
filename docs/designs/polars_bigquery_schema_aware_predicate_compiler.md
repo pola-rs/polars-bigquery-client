@@ -489,7 +489,7 @@ Inspecting BigQuery's `TableFieldSchema.collation` metadata in `core/schema.py` 
 
 *   PR 1A has no runtime SQL change and merges independently.
 *   PR 1B is a stateless client-side pass with no wire-protocol, storage, or public API changes; rollback is a direct revert or version downgrade.
-*   Public release waits until Follow-ups #1 and #2 merge on top of PR 1B. PR 1B adds the `"Private :: Do Not Upload"` classifier (which PyPI unconditionally rejects) alongside a `# NOTE(release):` comment in `py-polars-bigquery/pyproject.toml` to prevent accidental PyPI uploads during that window, and both are removed once Follow-ups #1 and #2 merge (see [Item 16](#16-py-polars-bigquerypyprojecttoml-modify--pr-1b)). Any emergency patch release during that window branches from prior release tag `v0.3.2`. Direct `main`-branch installs between PR 1B and Follow-up #1 experience temporary full-table scans on `FLOAT64` `>`/`>=` filters.
+*   Public release waits until Follow-ups #1 and #2 merge on top of PR 1B. PR 1B adds the `"Private :: Do Not Upload"` classifier (which PyPI unconditionally rejects) alongside a `# NOTE(release):` comment in `py-polars-bigquery/pyproject.toml` to prevent accidental PyPI uploads during that window, and both are removed once Follow-ups #1 and #2 merge (see [Item 16](#16-py-polars-bigquerypyprojecttoml-modify--pr-1b)). Any emergency patch release during that window branches from prior release tag `v0.4.0`. Direct `main`-branch installs between PR 1B and Follow-up #1 experience temporary full-table scans on `FLOAT64` `>`/`>=` filters.
 
 ## Future Improvements
 
