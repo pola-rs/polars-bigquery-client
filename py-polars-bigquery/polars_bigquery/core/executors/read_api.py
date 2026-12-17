@@ -280,7 +280,9 @@ def compile_read_api_plan(
             if source.maintain_order or op.offset > 0:
                 break
         elif isinstance(op, Filter):
-            compiled_pred = compiler.compile_predicate(op.predicate)
+            compiled_pred = compiler.compile_predicate(
+                op.predicate, bq_types=source.bq_types
+            )
             if compiled_pred.conjuncts:
                 conjuncts.extend(compiled_pred.conjuncts)
 

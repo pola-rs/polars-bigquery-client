@@ -130,9 +130,12 @@ def parse_fill_null_with_strategy(spec: Any, expr_json: Any) -> ParseRecord:
     """Parse a Polars `FillNullWithStrategy` Function node into an IR `FillNull` record.
 
     Only scalar constant strategies (`"Zero"` and `"One"`) are supported;
-    analytical and aggregate strategies (`"Forward"`, `"Backward"`, `"Min"`,
-    `"Max"`, `"Mean"`) cannot be evaluated per-row by the BigQuery Storage Read
-    API and return `UNSUPPORTED_RECORD`.
+    they emit `FillNull(expr, IntLiteral(0))` and `FillNull(expr, IntLiteral(1))`,
+    which Stage 2 (`validate_ir_types`) allows for `BQType.INT64`,
+    `BQType.FLOAT64`, and `BQType.NUMERIC` and degrades to `Unsupported()` for
+    all non-numeric types. Analytical and aggregate strategies (`"Forward"`,
+    `"Backward"`, `"Min"`, `"Max"`, `"Mean"`) cannot be evaluated per-row by
+    the BigQuery Storage Read API and return `UNSUPPORTED_RECORD`.
     """
     if not isinstance(spec, str) or spec not in _FILL_NULL_STRATEGY_VALUES:
         return UNSUPPORTED_RECORD

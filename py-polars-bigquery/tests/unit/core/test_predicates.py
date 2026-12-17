@@ -4,12 +4,61 @@ from __future__ import annotations
 
 import io
 import json
+from collections.abc import Mapping
 from typing import Any
 
 import polars as pl
 import pytest
 from polars_bigquery.core import compiler
+from polars_bigquery.core.types import BQType
 from polars_expressions_testing import unsupported
+
+_DEFAULT_BQ_TYPES: dict[str, BQType] = {
+    **dict.fromkeys(
+        (
+            "a",
+            "b",
+            "c",
+            "d",
+            "x",
+            "i",
+            "id",
+            "number",
+            "year",
+            "keep",
+            "keep_col",
+            "good",
+            "central_index_key",
+        ),
+        BQType.INT64,
+    ),
+    **dict.fromkeys(("f", "val", "score", "other_col"), BQType.FLOAT64),
+    **dict.fromkeys(
+        (
+            "str",
+            "name",
+            "prefix",
+            "status",
+            "company_name",
+            "measure_tag",
+            "units",
+            "tag",
+            "s",
+            "ts",
+        ),
+        BQType.STRING,
+    ),
+    **dict.fromkeys(("active", "flag", "flag1", "flag2"), BQType.BOOL),
+    **dict.fromkeys(("dt", "_PARTITIONDATE"), BQType.DATE),
+    **dict.fromkeys(("created_dt", "dt_us"), BQType.DATETIME),
+    **dict.fromkeys(("_PARTITIONTIME", "ts_us"), BQType.TIMESTAMP),
+}
+
+
+def predicate_to_row_restriction(
+    predicate: pl.Expr, *, bq_types: Mapping[str, BQType]
+) -> str:
+    return compiler.compile_predicate(predicate, bq_types=bq_types).sql
 
 
 def _json_literal_to_sql(literal_json: dict[str, Any]) -> str | None:
@@ -22,50 +71,74 @@ def _json_literal_to_sql(literal_json: dict[str, Any]) -> str | None:
 
 def test_is_null_expression() -> None:
     expr = pl.col("id").is_null()
-    assert compiler.predicate_to_row_restriction(expr) == "(`id` IS NULL)"
+    assert (
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
+        == "(`id` IS NULL)"
+    )
 
 
 def test_is_not_null_expression() -> None:
     expr = pl.col("id").is_not_null()
-    assert compiler.predicate_to_row_restriction(expr) == "(`id` IS NOT NULL)"
+    assert (
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
+        == "(`id` IS NOT NULL)"
+    )
 
 
 def test_parse_combined_expression() -> None:
     expr = (pl.col("str") == "2") & ((pl.col("id") > 10) | (pl.col("id") < 7.0))
     assert (
-        compiler.predicate_to_row_restriction(expr)
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
         == "((`str` = '2') AND ((`id` > 10) OR (`id` < 7.0)))"
     )
 
 
 def test_parse_gt() -> None:
     expr = pl.col("ts") > "2023-08-08"
-    assert compiler.predicate_to_row_restriction(expr) == "(`ts` > '2023-08-08')"
+    assert (
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
+        == "(`ts` > '2023-08-08')"
+    )
 
 
 def test_parse_gteq() -> None:
     expr = pl.col("ts") >= "2023-08-08"
-    assert compiler.predicate_to_row_restriction(expr) == "(`ts` >= '2023-08-08')"
+    assert (
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
+        == "(`ts` >= '2023-08-08')"
+    )
 
 
 def test_parse_eq() -> None:
     expr = pl.col("ts") == "2023-08-08"
-    assert compiler.predicate_to_row_restriction(expr) == "(`ts` = '2023-08-08')"
+    assert (
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
+        == "(`ts` = '2023-08-08')"
+    )
 
 
 def test_parse_lt() -> None:
     expr = pl.col("ts") < "2023-08-08"
-    assert compiler.predicate_to_row_restriction(expr) == "(`ts` < '2023-08-08')"
+    assert (
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
+        == "(`ts` < '2023-08-08')"
+    )
 
 
 def test_parse_lteq() -> None:
     expr = pl.col("ts") <= "2023-08-08"
-    assert compiler.predicate_to_row_restriction(expr) == "(`ts` <= '2023-08-08')"
+    assert (
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
+        == "(`ts` <= '2023-08-08')"
+    )
 
 
 def test_starts_with_expression() -> None:
     expr = pl.col("name").str.starts_with("T")
-    assert compiler.predicate_to_row_restriction(expr) == "STARTS_WITH(`name`, 'T')"
+    assert (
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
+        == "STARTS_WITH(`name`, 'T')"
+    )
 
 
 def test_starts_with_combined_expression() -> None:
@@ -75,7 +148,7 @@ def test_starts_with_combined_expression() -> None:
         & (pl.col("year") == 2000)
     )
     assert (
-        compiler.predicate_to_row_restriction(expr)
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
         == "(STARTS_WITH(`name`, 'T') AND (`number` > 10) AND (`year` = 2000))"
     )
 
@@ -83,26 +156,31 @@ def test_starts_with_combined_expression() -> None:
 def test_starts_with_column_prefix() -> None:
     expr = pl.col("name").str.starts_with(pl.col("prefix"))
     assert (
-        compiler.predicate_to_row_restriction(expr) == "STARTS_WITH(`name`, `prefix`)"
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
+        == "STARTS_WITH(`name`, `prefix`)"
     )
 
 
 def test_ends_with_expression() -> None:
     expr = pl.col("name").str.ends_with("xyz")
-    assert compiler.predicate_to_row_restriction(expr) == "ENDS_WITH(`name`, 'xyz')"
+    assert (
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
+        == "ENDS_WITH(`name`, 'xyz')"
+    )
 
 
 def test_not_starts_with_expression() -> None:
     expr = ~pl.col("name").str.starts_with("T")
     assert (
-        compiler.predicate_to_row_restriction(expr) == "(NOT STARTS_WITH(`name`, 'T'))"
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
+        == "(NOT STARTS_WITH(`name`, 'T'))"
     )
 
 
 def test_not_eq_and_boolean_literal() -> None:
     expr = (pl.col("status") != "DELETED") & (pl.col("active") == True)
     assert (
-        compiler.predicate_to_row_restriction(expr)
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
         == "((`status` != 'DELETED') AND (`active` = TRUE))"
     )
 
@@ -113,7 +191,7 @@ def test_flexible_column_names_and_string_escaping() -> None:
     # literals are single-quoted and escaped.
     expr = pl.col("user's-name 1") == "O'Reilly"
     assert (
-        compiler.predicate_to_row_restriction(expr)
+        predicate_to_row_restriction(expr, bq_types={"user's-name 1": BQType.STRING})
         == "(`user's-name 1` = 'O\\'Reilly')"
     )
 
@@ -123,7 +201,9 @@ def test_japanese_and_multilingual_column_names() -> None:
     # are valid BigQuery flexible column names (\p{L}, \p{N}, \p{Pc}, \p{Pd}).
     expr = (pl.col("ユーザー名") == "田中") & (pl.col("価格_円") > 1000)
     assert (
-        compiler.predicate_to_row_restriction(expr)
+        predicate_to_row_restriction(
+            expr, bq_types={"ユーザー名": BQType.STRING, "価格_円": BQType.INT64}
+        )
         == "((`ユーザー名` = '田中') AND (`価格_円` > 1000))"
     )
 
@@ -156,7 +236,7 @@ def test_unsupported_column_names_raise_value_error() -> None:
     for invalid_col in ("bad`col", "bad\\col", "bad.col", "bad$col", ""):
         expr = pl.col(invalid_col) == 1
         with pytest.raises(ValueError, match="Invalid BigQuery column name"):
-            compiler.predicate_to_row_restriction(expr)
+            predicate_to_row_restriction(expr, bq_types={invalid_col: BQType.INT64})
 
     # Length limit (>300 chars) is not enforced client-side so relaxed server limits work
     long_col = "a" * 301
@@ -167,13 +247,13 @@ def test_nan_and_inf_floats_cast_to_float64() -> None:
     # Polars expressions with float("nan") or float("inf") serialize with Float: null,
     # which cannot safely distinguish nan vs inf vs -inf. They safely fallback to in-memory filtering.
     expr_nan = pl.col("val") == float("nan")  # noqa: PLW0177
-    assert compiler.predicate_to_row_restriction(expr_nan) == ""
+    assert predicate_to_row_restriction(expr_nan, bq_types=_DEFAULT_BQ_TYPES) == ""
 
     expr_inf = pl.col("val") < float("inf")
-    assert compiler.predicate_to_row_restriction(expr_inf) == ""
+    assert predicate_to_row_restriction(expr_inf, bq_types=_DEFAULT_BQ_TYPES) == ""
 
     expr_neg_inf = pl.col("val") > float("-inf")
-    assert compiler.predicate_to_row_restriction(expr_neg_inf) == ""
+    assert predicate_to_row_restriction(expr_neg_inf, bq_types=_DEFAULT_BQ_TYPES) == ""
 
     # When JSON literals contain nan, inf, and -inf, they are correctly cast to FLOAT64
     assert _json_literal_to_sql({"Float64": "nan"}) == "CAST('nan' AS FLOAT64)"
@@ -184,18 +264,25 @@ def test_nan_and_inf_floats_cast_to_float64() -> None:
 
     # Boolean functions for NaN and Infinity
     assert (
-        compiler.predicate_to_row_restriction(pl.col("val").is_nan()) == "IS_NAN(`val`)"
+        predicate_to_row_restriction(pl.col("val").is_nan(), bq_types=_DEFAULT_BQ_TYPES)
+        == "IS_NAN(`val`)"
     )
     assert (
-        compiler.predicate_to_row_restriction(pl.col("val").is_not_nan())
+        predicate_to_row_restriction(
+            pl.col("val").is_not_nan(), bq_types=_DEFAULT_BQ_TYPES
+        )
         == "(NOT IS_NAN(`val`))"
     )
     assert (
-        compiler.predicate_to_row_restriction(pl.col("val").is_infinite())
+        predicate_to_row_restriction(
+            pl.col("val").is_infinite(), bq_types=_DEFAULT_BQ_TYPES
+        )
         == "IS_INF(`val`)"
     )
     assert (
-        compiler.predicate_to_row_restriction(pl.col("val").is_finite())
+        predicate_to_row_restriction(
+            pl.col("val").is_finite(), bq_types=_DEFAULT_BQ_TYPES
+        )
         == "(NOT IS_INF(`val`) AND NOT IS_NAN(`val`))"
     )
 
@@ -329,7 +416,10 @@ def test_json_literal_to_sql_all_scalar_types_and_immutability() -> None:
 
 def test_and_expression_preserves_valid_branch_with_unsupported_branch() -> None:
     expr = (pl.col("keep_col") == 1) & (unsupported(pl.col("other_col")) > 0.5)
-    assert compiler.predicate_to_row_restriction(expr) == "(`keep_col` = 1)"
+    assert (
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
+        == "(`keep_col` = 1)"
+    )
     df = pl.DataFrame({"keep_col": [1, 1, 2], "other_col": [0.1, 0.8, 0.9]})
     assert df.filter(expr).to_dict(as_series=False) == {
         "keep_col": [1],
@@ -498,11 +588,14 @@ def test_ir_frozen_dataclasses_and_submodules() -> None:
 def test_predicate_to_row_restriction_root_recursion_error_fallback(
     monkeypatch,
 ) -> None:
-    def raise_recursion(_expr_json):
+    def raise_recursion(_expr_json, *, bq_types):
+        del bq_types
         raise RecursionError("Maximum recursion depth exceeded")
 
     monkeypatch.setattr(compiler, "_json_expr_to_compiled_predicate", raise_recursion)
-    assert compiler.predicate_to_row_restriction(pl.col("a") == 1) == ""
+    assert (
+        predicate_to_row_restriction(pl.col("a") == 1, bq_types=_DEFAULT_BQ_TYPES) == ""
+    )
 
 
 def test_escape_sql_string_tabs_and_null_bytes() -> None:
@@ -527,14 +620,14 @@ def test_predicate_to_row_restriction_pseudo_column_and_physical_column() -> Non
         unsupported(pl.col("val")) > 0.5
     )
     assert (
-        compiler.predicate_to_row_restriction(expr)
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
         == "(`_PARTITIONDATE` = DATE(TIMESTAMP_SECONDS(19723 * 86400)))"
     )
 
     expr_or = (pl.col("_PARTITIONDATE") == date(2024, 1, 1)) | (
         unsupported(pl.col("val")) > 0.5
     )
-    assert compiler.predicate_to_row_restriction(expr_or) == ""
+    assert predicate_to_row_restriction(expr_or, bq_types=_DEFAULT_BQ_TYPES) == ""
 
 
 def test_negation_over_partial_and_does_not_drop_data() -> None:
@@ -544,7 +637,7 @@ def test_negation_over_partial_and_does_not_drop_data() -> None:
     expr = ~((pl.col("a") == 1) & (unsupported(pl.col("b")) > 0.5))
 
     # Act
-    sql = compiler.predicate_to_row_restriction(expr)
+    sql = predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
 
     # Assert
     assert sql == ""
@@ -555,7 +648,7 @@ def test_negation_over_exact_and_pushes_down() -> None:
     expr = ~((pl.col("a") == 1) & (pl.col("b") == 2))
 
     # Act
-    sql = compiler.predicate_to_row_restriction(expr)
+    sql = predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
 
     # Assert
     assert sql == "(NOT ((`a` = 1) AND (`b` = 2)))"
@@ -566,7 +659,7 @@ def test_or_over_partial_and_relaxes_to_superset() -> None:
     expr = ((pl.col("a") == 1) & (unsupported(pl.col("b")) > 0.5)) | (pl.col("c") == 3)
 
     # Act
-    sql = compiler.predicate_to_row_restriction(expr)
+    sql = predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
 
     # Assert
     assert sql == "((`a` = 1) OR (`c` = 3))"
@@ -602,7 +695,7 @@ def test_negation_over_or_with_partial_and_branch_pushes_down_exact_branch() -> 
     )
 
     # Act
-    sql = compiler.predicate_to_row_restriction(expr)
+    sql = predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
 
     # Assert
     assert sql == "(NOT (`c` = 3))"
@@ -616,7 +709,7 @@ def test_negation_over_or_with_both_partial_and_branches_does_not_drop_data() ->
     )
 
     # Act
-    sql = compiler.predicate_to_row_restriction(expr)
+    sql = predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
 
     # Assert
     assert sql == ""
@@ -624,7 +717,7 @@ def test_negation_over_or_with_both_partial_and_branches_does_not_drop_data() ->
 
 def test_bare_null_literal_comparison_not_pushed_down() -> None:
     expr = pl.col("a") == pl.lit(None)
-    assert compiler.predicate_to_row_restriction(expr) == ""
+    assert predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES) == ""
 
 
 def test_datetime_naive_vs_timezone_aware_pushdown() -> None:
@@ -635,14 +728,14 @@ def test_datetime_naive_vs_timezone_aware_pushdown() -> None:
         2024, 1, 1, 12, 0, tzinfo=timezone.utc
     )
     assert (
-        compiler.predicate_to_row_restriction(ts_expr)
+        predicate_to_row_restriction(ts_expr, bq_types=_DEFAULT_BQ_TYPES)
         == "(`_PARTITIONTIME` = TIMESTAMP_MICROS(1704110400000000))"
     )
 
     # Timezone-naive datetime -> BigQuery DATETIME
     dt_expr = pl.col("created_dt") == datetime(2024, 1, 1, 12, 0)  # noqa: DTZ001
     assert (
-        compiler.predicate_to_row_restriction(dt_expr)
+        predicate_to_row_restriction(dt_expr, bq_types=_DEFAULT_BQ_TYPES)
         == "(`created_dt` = DATETIME(TIMESTAMP_MICROS(1704110400000000)))"
     )
 
@@ -659,7 +752,7 @@ def test_sec_quarterly_financials_submission_partition_pushdown() -> None:
         )
     )
     assert (
-        compiler.predicate_to_row_restriction(expr)
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
         == "((`_PARTITIONDATE` >= DATE(TIMESTAMP_SECONDS(18262 * 86400))) "
         "AND (`_PARTITIONDATE` <= DATE(TIMESTAMP_SECONDS(18627 * 86400))) "
         "AND ((`central_index_key` IN (1652044, 1288776)) "
@@ -686,7 +779,7 @@ def test_sec_quarterly_financials_numbers_partition_pushdown() -> None:
         & pl.col("units").is_in(["USD", "shares"])
     )
     assert (
-        compiler.predicate_to_row_restriction(expr)
+        predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
         == "((`_PARTITIONDATE` >= DATE(TIMESTAMP_SECONDS(18262 * 86400))) "
         "AND (`_PARTITIONDATE` <= DATE(TIMESTAMP_SECONDS(18627 * 86400))) "
         "AND (`measure_tag` IN ('Revenues', 'RevenueFromContractWithCustomerExcludingAssessedTax', "
@@ -701,53 +794,70 @@ def test_is_in_and_string_contains_case_expressions() -> None:
 
     # Literal vs regex contains and lowercase
     assert (
-        compiler.predicate_to_row_restriction(
-            pl.col("name").str.to_lowercase().str.contains("alphabet", literal=True)
+        predicate_to_row_restriction(
+            pl.col("name").str.to_lowercase().str.contains("alphabet", literal=True),
+            bq_types=_DEFAULT_BQ_TYPES,
         )
         == "(STRPOS(LOWER(`name`), 'alphabet') > 0)"
     )
 
     # Series, Float, Boolean, Date, and Datetime lists in is_in
     assert (
-        compiler.predicate_to_row_restriction(
-            pl.col("tag").is_in(pl.Series(["a", "b"]))
+        predicate_to_row_restriction(
+            pl.col("tag").is_in(pl.Series(["a", "b"])), bq_types=_DEFAULT_BQ_TYPES
         )
         == "(`tag` IN ('a', 'b'))"
     )
     assert (
-        compiler.predicate_to_row_restriction(pl.col("score").is_in([1.5, 2.5]))
+        predicate_to_row_restriction(
+            pl.col("score").is_in([1.5, 2.5]), bq_types=_DEFAULT_BQ_TYPES
+        )
         == "(`score` IN (1.5, 2.5))"
     )
     assert (
-        compiler.predicate_to_row_restriction(pl.col("flag").is_in([True, False]))
+        predicate_to_row_restriction(
+            pl.col("flag").is_in([True, False]), bq_types=_DEFAULT_BQ_TYPES
+        )
         == "(`flag` IN (TRUE, FALSE))"
     )
     assert (
-        compiler.predicate_to_row_restriction(
-            pl.col("dt").is_in([date(2020, 1, 1), date(2020, 12, 31)])
+        predicate_to_row_restriction(
+            pl.col("dt").is_in([date(2020, 1, 1), date(2020, 12, 31)]),
+            bq_types=_DEFAULT_BQ_TYPES,
         )
         == "(`dt` IN (DATE(TIMESTAMP_SECONDS(18262 * 86400)), DATE(TIMESTAMP_SECONDS(18627 * 86400))))"
     )
     assert (
-        compiler.predicate_to_row_restriction(
-            pl.col("ts").is_in([datetime(2024, 1, 1, 12, 0, tzinfo=timezone.utc)])
+        predicate_to_row_restriction(
+            pl.col("ts").is_in([datetime(2024, 1, 1, 12, 0, tzinfo=timezone.utc)]),
+            bq_types={"ts": BQType.TIMESTAMP},
         )
         == "(`ts` IN (TIMESTAMP_MICROS(1704110400000000)))"
     )
 
     # Edge cases that must not push down (empty list, nulls_equal=True, NaN in float list, column rhs)
-    assert compiler.predicate_to_row_restriction(pl.col("a").is_in([])) == ""
     assert (
-        compiler.predicate_to_row_restriction(
-            pl.col("a").is_in([1, 2], nulls_equal=True)
+        predicate_to_row_restriction(pl.col("a").is_in([]), bq_types=_DEFAULT_BQ_TYPES)
+        == ""
+    )
+    assert (
+        predicate_to_row_restriction(
+            pl.col("a").is_in([1, 2], nulls_equal=True), bq_types=_DEFAULT_BQ_TYPES
         )
         == ""
     )
     assert (
-        compiler.predicate_to_row_restriction(pl.col("a").is_in([1.0, float("nan")]))
+        predicate_to_row_restriction(
+            pl.col("a").is_in([1.0, float("nan")]), bq_types={"a": BQType.FLOAT64}
+        )
         == ""
     )
-    assert compiler.predicate_to_row_restriction(pl.col("a").is_in(pl.col("b"))) == ""
+    assert (
+        predicate_to_row_restriction(
+            pl.col("a").is_in(pl.col("b")), bq_types=_DEFAULT_BQ_TYPES
+        )
+        == ""
+    )
 
 
 def test_json_path_parser_registration_and_dispatch() -> None:
@@ -932,7 +1042,9 @@ def test_parse_int_literal_enforces_bigquery_int64_bounds() -> None:
     valid_max_ir = compiler.parser.numeric.parse_int_literal(max_int64)
     overflow_ir = compiler.parser.numeric.parse_int_literal(overflow_uint64)
     underflow_ir = compiler.parser.numeric.parse_int_literal(underflow_int128)
-    series_sql = compiler.predicate_to_row_restriction(overflow_series_expr)
+    series_sql = predicate_to_row_restriction(
+        overflow_series_expr, bq_types=_DEFAULT_BQ_TYPES
+    )
 
     # Assert
     assert valid_max_ir == compiler.ir.IntLiteral(max_int64)
@@ -1228,7 +1340,9 @@ def test_contains_strict_false_and_direct_unit_parser_reject_parameterized_specs
     non_strict_regex_expr = pl.col("name").str.contains("[invalid", strict=False)
 
     # Act
-    non_strict_sql = compiler.predicate_to_row_restriction(non_strict_regex_expr)
+    non_strict_sql = predicate_to_row_restriction(
+        non_strict_regex_expr, bq_types=_DEFAULT_BQ_TYPES
+    )
     direct_not_record = compiler.parser.boolean.parse_not(
         {"unexpected": True}, [{"Column": "a"}]
     )
@@ -1587,7 +1701,7 @@ def test_de_morgan_rewriter_preserves_pushdown_for_supported_branches(
     expected_sql: str,
 ) -> None:
     # Arrange & Act
-    actual_sql = compiler.predicate_to_row_restriction(expr)
+    actual_sql = predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
 
     # Assert
     assert actual_sql == expected_sql
@@ -1779,31 +1893,36 @@ def test_rewriter_replace_children_rejects_invalid_arity(
 
 
 @pytest.mark.parametrize(
-    ("expr", "expected_sql"),
+    ("expr", "expected_sql", "bq_type_overrides"),
     [
         pytest.param(
             pl.coalesce("a", "b") == 1,
             "(COALESCE(`a`, `b`) = 1)",
+            None,
             id="two_column_names",
         ),
         pytest.param(
             pl.coalesce(["a", "b"]) == 1,
             "(COALESCE(`a`, `b`) = 1)",
+            None,
             id="column_name_list",
         ),
         pytest.param(
             pl.coalesce(pl.col("a"), pl.col("b"), 0) > 10,
             "(COALESCE(`a`, `b`, 0) > 10)",
+            None,
             id="columns_with_integer_default",
         ),
         pytest.param(
             pl.coalesce("a") == 1,
             "(COALESCE(`a`) = 1)",
+            None,
             id="single_column",
         ),
         pytest.param(
             pl.coalesce(pl.col("flag1"), pl.col("flag2"), False),
             "COALESCE(`flag1`, `flag2`, FALSE)",
+            None,
             id="top_level_boolean_coalesce",
         ),
         pytest.param(
@@ -1814,21 +1933,25 @@ def test_rewriter_replace_children_rejects_invalid_arity(
             )
             == "abc",
             "(COALESCE(LOWER(`a`), UPPER(`b`), 'fallback') = 'abc')",
+            {"a": BQType.STRING, "b": BQType.STRING},
             id="nested_string_functions_in_coalesce",
         ),
         pytest.param(
             pl.coalesce(pl.coalesce("a", "b"), "c", 0) == 5,
             "(COALESCE(COALESCE(`a`, `b`), `c`, 0) = 5)",
+            None,
             id="nested_coalesce",
         ),
         pytest.param(
             (pl.coalesce("a", "b", 0) > 5) & (unsupported(pl.col("c")) == 1),
             "(COALESCE(`a`, `b`, 0) > 5)",
+            None,
             id="coalesce_in_conjunction_with_unsupported_sibling",
         ),
         pytest.param(
             pl.coalesce(~((pl.col("a") == 1) | (pl.col("b") == 2)), pl.col("c")),
             "COALESCE(((NOT (`a` = 1)) AND (NOT (`b` = 2))), `c`)",
+            {"c": BQType.BOOL},
             id="de_morgan_rewrite_inside_coalesce_operand",
         ),
         pytest.param(
@@ -1840,6 +1963,7 @@ def test_rewriter_replace_children_rejects_invalid_arity(
                 )
             ),
             "(`x` IN (1, 2, 3))",
+            None,
             id="eager_coalesce_series_in_is_in",
         ),
     ],
@@ -1847,31 +1971,40 @@ def test_rewriter_replace_children_rejects_invalid_arity(
 def test_coalesce_expression_pushdown(
     expr: pl.Expr,
     expected_sql: str,
+    bq_type_overrides: Mapping[str, BQType] | None,
 ) -> None:
     # Arrange & Act
-    actual_sql = compiler.predicate_to_row_restriction(expr)
+    bq_types = (
+        _DEFAULT_BQ_TYPES
+        if bq_type_overrides is None
+        else {**_DEFAULT_BQ_TYPES, **bq_type_overrides}
+    )
+    actual_sql = predicate_to_row_restriction(expr, bq_types=bq_types)
 
     # Assert
     assert actual_sql == expected_sql
 
 
 @pytest.mark.parametrize(
-    ("expr", "expected_sql"),
+    ("expr", "expected_sql", "bq_type_overrides"),
     [
         pytest.param(
             pl.coalesce(unsupported(pl.col("a")), pl.col("b")) == 1,
             "",
+            None,
             id="unsupported_first_operand",
         ),
         pytest.param(
             pl.coalesce(pl.col("a"), unsupported(pl.col("b"))) == 1,
             "",
+            None,
             id="unsupported_second_operand",
         ),
         pytest.param(
             (pl.coalesce(unsupported(pl.col("a")), pl.col("b")) == 1)
             & (pl.col("c") == 2),
             "(`c` = 2)",
+            None,
             id="unsupported_coalesce_operand_preserves_sibling_and_branch",
         ),
         pytest.param(
@@ -1880,6 +2013,7 @@ def test_coalesce_expression_pushdown(
                 pl.col("c") == 3,
             ),
             "",
+            None,
             id="inexact_conjunction_operand_degrades_coalesce",
         ),
         pytest.param(
@@ -1889,26 +2023,31 @@ def test_coalesce_expression_pushdown(
             )
             & (pl.col("d") == 4),
             "(`d` = 4)",
+            None,
             id="inexact_de_morgan_operand_inside_coalesce_preserves_outer_and",
         ),
         pytest.param(
             pl.coalesce(pl.lit(None), pl.col("a"), pl.lit("default")) == "x",
             "",
+            {"a": BQType.STRING},
             id="null_literal_operand",
         ),
         pytest.param(
             pl.coalesce(pl.lit(None), pl.lit(None)) == 1,
             "",
+            None,
             id="all_null_literal_operands",
         ),
         pytest.param(
             pl.coalesce(pl.lit([1, 2]), pl.col("a")) == 1,
             "",
+            None,
             id="list_literal_operand",
         ),
         pytest.param(
             pl.coalesce(pl.Series("a", [1, 2]), pl.Series("b", [3, 4])) == 1,
             "",
+            None,
             id="series_literal_operands",
         ),
     ],
@@ -1916,9 +2055,15 @@ def test_coalesce_expression_pushdown(
 def test_coalesce_unsupported_and_degraded_cases(
     expr: pl.Expr,
     expected_sql: str,
+    bq_type_overrides: Mapping[str, BQType] | None,
 ) -> None:
     # Arrange & Act
-    actual_sql = compiler.predicate_to_row_restriction(expr)
+    bq_types = (
+        _DEFAULT_BQ_TYPES
+        if bq_type_overrides is None
+        else {**_DEFAULT_BQ_TYPES, **bq_type_overrides}
+    )
+    actual_sql = predicate_to_row_restriction(expr, bq_types=bq_types)
 
     # Assert
     assert actual_sql == expected_sql
@@ -2278,7 +2423,7 @@ def test_emit_coalesce_sql_rejects_invalid_inputs(
 )
 def test_when_then_otherwise_pushdown(expr: pl.Expr, expected_sql: str) -> None:
     # Arrange & Act
-    actual_sql = compiler.predicate_to_row_restriction(expr)
+    actual_sql = predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
 
     # Assert
     assert actual_sql == expected_sql
@@ -2353,7 +2498,7 @@ def test_when_then_otherwise_pushdown(expr: pl.Expr, expected_sql: str) -> None:
 )
 def test_when_rejects_any_unsupported_or_inexact_descendant(expr: pl.Expr) -> None:
     # Arrange & Act
-    actual_sql = compiler.predicate_to_row_restriction(expr)
+    actual_sql = predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
 
     # Assert
     assert actual_sql == ""
@@ -2985,57 +3130,67 @@ def test_emit_ternary_and_when_sql_rejects_invalid_inputs(
 
 
 @pytest.mark.parametrize(
-    ("expr", "expected_sql"),
+    ("expr", "expected_sql", "bq_type_overrides"),
     [
         pytest.param(
             pl.col("a").fill_null(0) == 1,
             "(IFNULL(`a`, 0) = 1)",
+            None,
             id="fill_with_int_literal",
         ),
         pytest.param(
             pl.col("a").fill_null("default") == "x",
             "(IFNULL(`a`, 'default') = 'x')",
+            {"a": BQType.STRING},
             id="fill_with_string_literal",
         ),
         pytest.param(
             pl.col("a").fill_null(pl.col("b")) > 10,
             "(IFNULL(`a`, `b`) > 10)",
+            None,
             id="fill_with_column_expr",
         ),
         pytest.param(
             pl.col("flag").fill_null(False),
             "IFNULL(`flag`, FALSE)",
+            None,
             id="top_level_boolean_fill_null",
         ),
         pytest.param(
             pl.col("a").fill_null(strategy="zero") == 0,
             "(IFNULL(`a`, 0) = 0)",
+            None,
             id="strategy_zero",
         ),
         pytest.param(
             pl.col("a").fill_null(strategy="one") == 1,
             "(IFNULL(`a`, 1) = 1)",
+            None,
             id="strategy_one",
         ),
         pytest.param(
             pl.col("a").str.to_lowercase().fill_null(pl.col("b").str.to_uppercase())
             == "abc",
             "(IFNULL(LOWER(`a`), UPPER(`b`)) = 'abc')",
+            {"a": BQType.STRING, "b": BQType.STRING},
             id="nested_string_functions_in_fill_null",
         ),
         pytest.param(
             pl.col("a").fill_null(pl.col("b")).fill_null(0) == 5,
             "(IFNULL(IFNULL(`a`, `b`), 0) = 5)",
+            None,
             id="chained_fill_null",
         ),
         pytest.param(
             (pl.col("a").fill_null(0) > 5) & (unsupported(pl.col("c")) == 1),
             "(IFNULL(`a`, 0) > 5)",
+            None,
             id="fill_null_in_conjunction_with_unsupported_sibling",
         ),
         pytest.param(
             (~((pl.col("a") == 1) | (pl.col("b") == 2))).fill_null(pl.col("c")),
             "IFNULL(((NOT (`a` = 1)) AND (NOT (`b` = 2))), `c`)",
+            {"c": BQType.BOOL},
             id="de_morgan_rewrite_inside_fill_null_operand",
         ),
     ],
@@ -3043,9 +3198,15 @@ def test_emit_ternary_and_when_sql_rejects_invalid_inputs(
 def test_fill_null_expression_pushdown(
     expr: pl.Expr,
     expected_sql: str,
+    bq_type_overrides: Mapping[str, BQType] | None,
 ) -> None:
     # Arrange & Act
-    actual_sql = compiler.predicate_to_row_restriction(expr)
+    bq_types = (
+        _DEFAULT_BQ_TYPES
+        if bq_type_overrides is None
+        else {**_DEFAULT_BQ_TYPES, **bq_type_overrides}
+    )
+    actual_sql = predicate_to_row_restriction(expr, bq_types=bq_types)
 
     # Assert
     assert actual_sql == expected_sql
@@ -3156,7 +3317,7 @@ def test_fill_null_unsupported_and_degraded_cases(
     expected_sql: str,
 ) -> None:
     # Arrange & Act
-    actual_sql = compiler.predicate_to_row_restriction(expr)
+    actual_sql = predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
 
     # Assert
     assert actual_sql == expected_sql
@@ -3290,7 +3451,7 @@ def test_is_null_and_is_not_null_expression_pushdown(
     expected_sql: str,
 ) -> None:
     # Arrange & Act
-    actual_sql = compiler.predicate_to_row_restriction(expr)
+    actual_sql = predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
 
     # Assert
     assert actual_sql == expected_sql
@@ -3358,14 +3519,14 @@ def test_is_null_and_is_not_null_unsupported_and_degraded_cases(
     expected_sql: str,
 ) -> None:
     # Arrange & Act
-    actual_sql = compiler.predicate_to_row_restriction(expr)
+    actual_sql = predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
 
     # Assert
     assert actual_sql == expected_sql
 
 
 @pytest.mark.parametrize(
-    ("expr", "expected_sql"),
+    ("expr", "expected_sql", "bq_type_overrides"),
     [
         # `drop_nulls()` changes series length and can broadcast length-1 arrays
         # or raise ShapeError inside Polars `.filter()`, so hoisting `IS NOT NULL`
@@ -3374,61 +3535,73 @@ def test_is_null_and_is_not_null_unsupported_and_degraded_cases(
         pytest.param(
             pl.col("flag").drop_nulls(),
             "",
+            None,
             id="top_level_boolean_drop_nulls",
         ),
         pytest.param(
             pl.col("a").drop_nulls() == 1,
             "",
+            None,
             id="drop_nulls_in_equality_comparison",
         ),
         pytest.param(
             pl.col("a").str.to_lowercase().drop_nulls() == "abc",
             "",
+            {"a": BQType.STRING},
             id="drop_nulls_on_string_function",
         ),
         pytest.param(
             pl.col("a").drop_nulls().str.to_lowercase() == "abc",
             "",
+            {"a": BQType.STRING},
             id="string_function_on_drop_nulls",
         ),
         pytest.param(
             pl.col("a").drop_nulls().str.to_lowercase().drop_nulls() == "abc",
             "",
+            {"a": BQType.STRING},
             id="nested_drop_nulls_chain",
         ),
         pytest.param(
             (pl.col("a").drop_nulls() == 1) & (pl.col("b").drop_nulls() == 2),
             "",
+            None,
             id="multiple_drop_nulls_in_conjunction",
         ),
         pytest.param(
             (pl.col("a").drop_nulls() > 5) & (pl.col("c") == 1),
             "(`c` = 1)",
+            None,
             id="drop_nulls_in_conjunction_preserves_valid_sibling",
         ),
         pytest.param(
             (pl.col("a").drop_nulls() > 5) & (unsupported(pl.col("c")) == 1),
             "",
+            None,
             id="drop_nulls_in_conjunction_with_unsupported_sibling",
         ),
         pytest.param(
             pl.col("a").drop_nulls() == unsupported(pl.col("b")),
             "",
+            None,
             id="drop_nulls_with_unsupported_comparison_sibling_falls_back",
         ),
         pytest.param(
             ~((pl.col("a").drop_nulls() == 1) | (pl.col("b") == 2)),
             "(NOT (`b` = 2))",
+            None,
             id="drop_nulls_in_de_morgan_preserves_valid_sibling",
         ),
         pytest.param(
             (~((pl.col("a") == 1) | (pl.col("b") == 2))).drop_nulls(),
             "",
+            None,
             id="de_morgan_rewrite_inside_drop_nulls",
         ),
         pytest.param(
             pl.when(pl.col("a") == 1).then(pl.col("b") == 2).drop_nulls(),
             "",
+            None,
             id="when_without_otherwise_inside_drop_nulls",
         ),
     ],
@@ -3436,9 +3609,15 @@ def test_is_null_and_is_not_null_unsupported_and_degraded_cases(
 def test_drop_nulls_expression_pushdown(
     expr: pl.Expr,
     expected_sql: str,
+    bq_type_overrides: Mapping[str, BQType] | None,
 ) -> None:
     # Arrange & Act
-    actual_sql = compiler.predicate_to_row_restriction(expr)
+    bq_types = (
+        _DEFAULT_BQ_TYPES
+        if bq_type_overrides is None
+        else {**_DEFAULT_BQ_TYPES, **bq_type_overrides}
+    )
+    actual_sql = predicate_to_row_restriction(expr, bq_types=bq_types)
 
     # Assert
     assert actual_sql == expected_sql
@@ -3492,7 +3671,7 @@ def test_drop_nulls_unsupported_and_degraded_cases(
     expected_sql: str,
 ) -> None:
     # Arrange & Act
-    actual_sql = compiler.predicate_to_row_restriction(expr)
+    actual_sql = predicate_to_row_restriction(expr, bq_types=_DEFAULT_BQ_TYPES)
 
     # Assert
     assert actual_sql == expected_sql
@@ -3607,15 +3786,17 @@ def test_compile_ir_to_sql_returns_exactness() -> None:
 def test_predicate_to_row_restriction_flat_and_true_omission() -> None:
     right_assoc = (pl.col("a") == 1) & ((pl.col("b") == 2) & (pl.col("c") == 3))
     assert (
-        compiler.predicate_to_row_restriction(right_assoc)
+        predicate_to_row_restriction(right_assoc, bq_types=_DEFAULT_BQ_TYPES)
         == "((`a` = 1) AND (`b` = 2) AND (`c` = 3))"
     )
-    assert compiler.predicate_to_row_restriction(pl.lit(True)) == ""
+    assert predicate_to_row_restriction(pl.lit(True), bq_types=_DEFAULT_BQ_TYPES) == ""
 
 
 def test_compile_predicate_structured_conjuncts_and_exactness() -> None:
     # Single exact comparison
-    res_single = compiler.compile_predicate(pl.col("a") == 1)
+    res_single = compiler.compile_predicate(
+        pl.col("a") == 1, bq_types=_DEFAULT_BQ_TYPES
+    )
     assert res_single == compiler.CompiledPredicate(
         conjuncts=("(`a` = 1)",), is_exact=True
     )
@@ -3623,7 +3804,7 @@ def test_compile_predicate_structured_conjuncts_and_exactness() -> None:
 
     # Multi-conjunct flattening (including right-associative nesting)
     expr = (pl.col("a") == 1) & ((pl.col("b") == 2) & (pl.col("c") == 3))
-    res_multi = compiler.compile_predicate(expr)
+    res_multi = compiler.compile_predicate(expr, bq_types=_DEFAULT_BQ_TYPES)
     assert res_multi == compiler.CompiledPredicate(
         conjuncts=("(`a` = 1)", "(`b` = 2)", "(`c` = 3)"),
         is_exact=True,
@@ -3631,33 +3812,40 @@ def test_compile_predicate_structured_conjuncts_and_exactness() -> None:
 
     # Conjuncts from pl.all_horizontal
     res_all_h = compiler.compile_predicate(
-        pl.all_horizontal(pl.col("a") == 1, pl.col("b") == 2, pl.col("c") == 3)
+        pl.all_horizontal(pl.col("a") == 1, pl.col("b") == 2, pl.col("c") == 3),
+        bq_types=_DEFAULT_BQ_TYPES,
     )
     assert res_all_h.conjuncts == ("(`a` = 1)", "(`b` = 2)", "(`c` = 3)")
     assert res_all_h.is_exact is True
 
     # Conjuncts introduced by rewrite_de_morgan: ~(a | b) -> (~a) & (~b)
-    res_dm = compiler.compile_predicate(~((pl.col("a") == 1) | (pl.col("b") == 2)))
+    res_dm = compiler.compile_predicate(
+        ~((pl.col("a") == 1) | (pl.col("b") == 2)), bq_types=_DEFAULT_BQ_TYPES
+    )
     assert res_dm.conjuncts == ("(NOT (`a` = 1))", "(NOT (`b` = 2))")
     assert res_dm.is_exact is True
 
     # DropNulls is unregistered and parses directly to Unsupported (length-1 broadcast safety)
-    res_dn = compiler.compile_predicate((pl.col("a") > 1).drop_nulls())
+    res_dn = compiler.compile_predicate(
+        (pl.col("a") > 1).drop_nulls(), bq_types=_DEFAULT_BQ_TYPES
+    )
     assert res_dn == compiler.CompiledPredicate(conjuncts=(), is_exact=False)
 
     # Trivial TRUE conjunct omitted while keeping is_exact=True
-    res_true = compiler.compile_predicate(pl.lit(True))
+    res_true = compiler.compile_predicate(pl.lit(True), bq_types=_DEFAULT_BQ_TYPES)
     assert res_true == compiler.CompiledPredicate(conjuncts=(), is_exact=True)
     assert res_true.sql == ""
 
-    res_and_true = compiler.compile_predicate((pl.col("a") == 1) & pl.lit(True))
+    res_and_true = compiler.compile_predicate(
+        (pl.col("a") == 1) & pl.lit(True), bq_types=_DEFAULT_BQ_TYPES
+    )
     assert res_and_true == compiler.CompiledPredicate(
         conjuncts=("(`a` = 1)",), is_exact=True
     )
 
     # Partially pushable supported & unsupported
     res_partial = compiler.compile_predicate(
-        (pl.col("a") == 1) & unsupported(pl.col("b"))
+        (pl.col("a") == 1) & unsupported(pl.col("b")), bq_types=_DEFAULT_BQ_TYPES
     )
     assert res_partial == compiler.CompiledPredicate(
         conjuncts=("(`a` = 1)",), is_exact=False
@@ -3677,7 +3865,9 @@ def test_compile_predicate_structured_conjuncts_and_exactness() -> None:
     )
 
     # Completely unpushable
-    res_unpush = compiler.compile_predicate(unsupported(pl.col("a")))
+    res_unpush = compiler.compile_predicate(
+        unsupported(pl.col("a")), bq_types=_DEFAULT_BQ_TYPES
+    )
     assert res_unpush == compiler.CompiledPredicate(conjuncts=(), is_exact=False)
     assert res_unpush.sql == ""
 
@@ -3725,7 +3915,9 @@ def test_compile_predicate_handles_polars_serialization_error_on_udf() -> None:
         "serialize",
         side_effect=pl.exceptions.ComputeError("cannot serialize UDF"),
     ):
-        result = compiler.compile_predicate(pl.col("a") == 1)
+        result = compiler.compile_predicate(
+            pl.col("a") == 1, bq_types=_DEFAULT_BQ_TYPES
+        )
     assert result == compiler.CompiledPredicate(conjuncts=(), is_exact=False)
 
 
@@ -3751,7 +3943,10 @@ def test_drop_nulls_broadcast_superset_differential_regression() -> None:
     df_bool = pl.DataFrame({"flag": [None, True, None]})
     expr_bool_drop_nulls = pl.col("flag").drop_nulls()
     assert df_bool.filter(expr_bool_drop_nulls).height == 3
-    assert compiler.predicate_to_row_restriction(expr_bool_drop_nulls) == ""
+    assert (
+        predicate_to_row_restriction(expr_bool_drop_nulls, bq_types=_DEFAULT_BQ_TYPES)
+        == ""
+    )
 
     # 0 or >= 2 non-null values alongside nulls raise ShapeError in Polars.
     df_all_null = pl.DataFrame({"flag": [None, None]}, schema={"flag": pl.Boolean()})
@@ -3767,24 +3962,35 @@ def test_drop_nulls_broadcast_superset_differential_regression() -> None:
     # it across ALL rows, keeping the row where `s` IS NULL!
     expr_broadcast_eq = pl.col("s").drop_nulls() == "a"
     assert df.filter(expr_broadcast_eq).height == 2
-    assert compiler.predicate_to_row_restriction(expr_broadcast_eq) == ""
+    assert (
+        predicate_to_row_restriction(expr_broadcast_eq, bq_types=_DEFAULT_BQ_TYPES)
+        == ""
+    )
 
     expr_broadcast_or = pl.col("flag") | (pl.col("s").drop_nulls() == "b")
     kept = df.filter(expr_broadcast_or)
     assert kept["flag"].to_list() == [True]
     assert kept["s"].to_list() == [None]
-    assert compiler.predicate_to_row_restriction(expr_broadcast_or) == ""
+    assert (
+        predicate_to_row_restriction(expr_broadcast_or, bq_types=_DEFAULT_BQ_TYPES)
+        == ""
+    )
 
     # Conjunction preserves valid sibling while dropping drop_nulls branch.
     expr_compound = (pl.col("s").drop_nulls() == "a") & pl.col("flag")
-    assert compiler.predicate_to_row_restriction(expr_compound) == "`flag`"
+    assert (
+        predicate_to_row_restriction(expr_compound, bq_types=_DEFAULT_BQ_TYPES)
+        == "`flag`"
+    )
 
     # Contrast: `LazyFrame.drop_nulls()` / `is_not_null()` checks rows individually
     # and pushes down as `IS NOT NULL`.
     assert df_bool.drop_nulls(subset=["flag"]).height == 1
     assert df_bool.filter(pl.col("flag").is_not_null()).height == 1
     assert (
-        compiler.predicate_to_row_restriction(pl.col("flag").is_not_null())
+        predicate_to_row_restriction(
+            pl.col("flag").is_not_null(), bq_types=_DEFAULT_BQ_TYPES
+        )
         == "(`flag` IS NOT NULL)"
     )
 
@@ -3856,24 +4062,26 @@ def test_rewrite_boolean_when_suppresses_tautology_and_scales_linearly() -> None
         .then(True)
         .otherwise(False)
     )
-    assert compiler.predicate_to_row_restriction(taut_chain) == ""
-    assert compiler.compile_predicate(taut_chain) == compiler.CompiledPredicate(
-        conjuncts=(), is_exact=False
-    )
+    assert predicate_to_row_restriction(taut_chain, bq_types=_DEFAULT_BQ_TYPES) == ""
+    assert compiler.compile_predicate(
+        taut_chain, bq_types=_DEFAULT_BQ_TYPES
+    ) == compiler.CompiledPredicate(conjuncts=(), is_exact=False)
 
     # Both branches Unsupported (e.g. non-boolean expressions) degrades immediately.
     unsup_both = (
         pl.when(pl.col("good") == 1).then(pl.col("i") * 2).otherwise(pl.col("i") * 3)
     )
-    assert compiler.predicate_to_row_restriction(unsup_both) == ""
+    assert predicate_to_row_restriction(unsup_both, bq_types=_DEFAULT_BQ_TYPES) == ""
 
     # When both branches are `True`, an exact predicate simplifies to `TRUE` (`is_exact=True`),
     # whereas an `Unsupported` predicate degrades to `Unsupported()` (`is_exact=False`).
     assert compiler.compile_predicate(
-        pl.when(pl.col("good") == 1).then(True).otherwise(True)
+        pl.when(pl.col("good") == 1).then(True).otherwise(True),
+        bq_types=_DEFAULT_BQ_TYPES,
     ) == compiler.CompiledPredicate(conjuncts=(), is_exact=True)
     assert compiler.compile_predicate(
-        pl.when(pl.col("i") * 2 == 4).then(True).otherwise(True)
+        pl.when(pl.col("i") * 2 == 4).then(True).otherwise(True),
+        bq_types=_DEFAULT_BQ_TYPES,
     ) == compiler.CompiledPredicate(conjuncts=(), is_exact=False)
 
     # `Not(Or(...))` and negated `when(Or(...)).then(False).otherwise(True)` branches split
@@ -3884,7 +4092,7 @@ def test_rewrite_boolean_when_suppresses_tautology_and_scales_linearly() -> None
         .otherwise(~((pl.col("a") == 2) | (pl.col("i") * 2 == 4)))
     )
     assert (
-        compiler.predicate_to_row_restriction(de_morgan_chain)
+        predicate_to_row_restriction(de_morgan_chain, bq_types=_DEFAULT_BQ_TYPES)
         == "((`good` = 1) OR ((NOT COALESCE((`good` = 1), FALSE)) AND (NOT (`a` = 2))))"
     )
     de_morgan_when_chain = (
@@ -3895,7 +4103,7 @@ def test_rewrite_boolean_when_suppresses_tautology_and_scales_linearly() -> None
         .otherwise(True)
     )
     assert (
-        compiler.predicate_to_row_restriction(de_morgan_when_chain)
+        predicate_to_row_restriction(de_morgan_when_chain, bq_types=_DEFAULT_BQ_TYPES)
         == "((`good` = 1) OR ((NOT COALESCE((`good` = 1), FALSE)) AND (NOT COALESCE((`a` = 2), FALSE))))"
     )
 
@@ -3981,14 +4189,14 @@ def test_compile_ir_conjuncts_to_sql_skips_null_literal() -> None:
             right=compiler.ir.NullLiteral(),
         )
     ) == (("(`a` = 1)",), False)
-    assert compiler.compile_predicate(pl.lit(None)) == compiler.CompiledPredicate(
-        conjuncts=(), is_exact=False
-    )
     assert compiler.compile_predicate(
-        pl.lit(True) & pl.lit(None)
+        pl.lit(None), bq_types=_DEFAULT_BQ_TYPES
     ) == compiler.CompiledPredicate(conjuncts=(), is_exact=False)
     assert compiler.compile_predicate(
-        (pl.col("a") == 1) & pl.lit(None)
+        pl.lit(True) & pl.lit(None), bq_types=_DEFAULT_BQ_TYPES
+    ) == compiler.CompiledPredicate(conjuncts=(), is_exact=False)
+    assert compiler.compile_predicate(
+        (pl.col("a") == 1) & pl.lit(None), bq_types=_DEFAULT_BQ_TYPES
     ) == compiler.CompiledPredicate(conjuncts=("(`a` = 1)",), is_exact=False)
 
 
@@ -4000,16 +4208,18 @@ def test_float32_literal_widens_through_ieee754_binary32() -> None:
     expected_val = struct.unpack("<f", struct.pack("<f", 0.1))[0]
     assert expected_val != 0.1
 
-    sql = compiler.predicate_to_row_restriction(
+    sql = predicate_to_row_restriction(
         pl.col("f") == pl.lit(0.1, dtype=pl.Float32),
+        bq_types=_DEFAULT_BQ_TYPES,
     )
     assert sql == f"(`f` = {expected_val!r})"
 
     # Exact dyadic rationals remain unchanged through binary32 packing
     for exact in (0.25, 0.5, 1.5):
         assert (
-            compiler.predicate_to_row_restriction(
-                pl.col("f") == pl.lit(exact, dtype=pl.Float32)
+            predicate_to_row_restriction(
+                pl.col("f") == pl.lit(exact, dtype=pl.Float32),
+                bq_types=_DEFAULT_BQ_TYPES,
             )
             == f"(`f` = {exact!r})"
         )
@@ -4060,6 +4270,7 @@ def test_float32_literal_widens_through_ieee754_binary32() -> None:
                 "right": {"Literal": {"Scalar": {"Float32": 1e50}}},
             }
         },
+        bq_types={"f": BQType.FLOAT64},
     ) == compiler.CompiledPredicate(conjuncts=(), is_exact=False)
 
 
@@ -4090,29 +4301,32 @@ def test_nanosecond_datetime_literals_preserve_unit_and_reject_submicrosecond() 
 
     # Exact-microsecond scalar `ns` literals push down to BigQuery `TIMESTAMP_MICROS`.
     assert (
-        compiler.predicate_to_row_restriction(
-            pl.col("dt_us") == pl.lit(dt.datetime(2024, 1, 1), dtype=pl.Datetime("ns"))  # noqa: DTZ001
+        predicate_to_row_restriction(
+            pl.col("dt_us") == pl.lit(dt.datetime(2024, 1, 1), dtype=pl.Datetime("ns")),  # noqa: DTZ001
+            bq_types=_DEFAULT_BQ_TYPES,
         )
         == f"(`dt_us` = DATETIME(TIMESTAMP_MICROS({ts_us_2024})))"
     )
     assert (
-        compiler.predicate_to_row_restriction(
+        predicate_to_row_restriction(
             pl.col("ts_us")
             == pl.lit(
                 dt.datetime(2024, 1, 1, tzinfo=dt.timezone.utc),
                 dtype=pl.Datetime("ns", "UTC"),
-            )
+            ),
+            bq_types=_DEFAULT_BQ_TYPES,
         )
         == f"(`ts_us` = TIMESTAMP_MICROS({ts_us_2024}))"
     )
     # Pre-1970 exact-microsecond `ns` literal (`-1000 ns` == `-1 us`).
     assert (
-        compiler.predicate_to_row_restriction(
+        predicate_to_row_restriction(
             pl.col("dt_us")
             == pl.lit(
                 dt.datetime(1969, 12, 31, 23, 59, 59, 999999),  # noqa: DTZ001
                 dtype=pl.Datetime("ns"),
-            )
+            ),
+            bq_types=_DEFAULT_BQ_TYPES,
         )
         == "(`dt_us` = DATETIME(TIMESTAMP_MICROS(-1)))"
     )
@@ -4130,7 +4344,8 @@ def test_nanosecond_datetime_literals_preserve_unit_and_reject_submicrosecond() 
                         }
                     },
                 }
-            }
+            },
+            bq_types={"ts_us": BQType.TIMESTAMP},
         ) == compiler.CompiledPredicate(conjuncts=(), is_exact=False)
 
     # Defensive guard inside SQL emitter for manually constructed inexact `ns` IR nodes.
@@ -4185,7 +4400,9 @@ def test_nanosecond_datetime_literals_preserve_unit_and_reject_submicrosecond() 
         dtype=pl.Datetime("ns"),
     )
     assert (
-        compiler.predicate_to_row_restriction(pl.col("dt_us").is_in(ns_series))
+        predicate_to_row_restriction(
+            pl.col("dt_us").is_in(ns_series), bq_types=_DEFAULT_BQ_TYPES
+        )
         == f"(`dt_us` IN (DATETIME(TIMESTAMP_MICROS({ts_us_2024}))))"
     )
 
@@ -4194,7 +4411,9 @@ def test_nanosecond_datetime_literals_preserve_unit_and_reject_submicrosecond() 
         dtype=pl.Datetime("ns", "UTC"),
     )
     assert (
-        compiler.predicate_to_row_restriction(pl.col("ts_us").is_in(ns_utc_series))
+        predicate_to_row_restriction(
+            pl.col("ts_us").is_in(ns_utc_series), bq_types=_DEFAULT_BQ_TYPES
+        )
         == f"(`ts_us` IN (TIMESTAMP_MICROS({ts_us_2024})))"
     )
 
@@ -4216,22 +4435,27 @@ def test_nanosecond_datetime_literals_preserve_unit_and_reject_submicrosecond() 
     # `is_in` with ANY sub-microsecond `Datetime("ns")` element degrades to Unsupported.
     inexact_ns_series = pl.Series([0, 500], dtype=pl.Int64).cast(pl.Datetime("ns"))
     assert (
-        compiler.predicate_to_row_restriction(pl.col("dt_us").is_in(inexact_ns_series))
+        predicate_to_row_restriction(
+            pl.col("dt_us").is_in(inexact_ns_series), bq_types=_DEFAULT_BQ_TYPES
+        )
         == ""
     )
     inexact_ns_utc_series = pl.Series([0, -1500], dtype=pl.Int64).cast(
         pl.Datetime("ns", "UTC")
     )
     assert (
-        compiler.predicate_to_row_restriction(
-            pl.col("ts_us").is_in(inexact_ns_utc_series)
+        predicate_to_row_restriction(
+            pl.col("ts_us").is_in(inexact_ns_utc_series), bq_types=_DEFAULT_BQ_TYPES
         )
         == ""
     )
 
     # Exact sibling conjunct survives partial pushdown alongside an unsupported `ns` branch.
     inexact_partial = pl.col("dt_us").is_in(inexact_ns_series) & pl.col("flag")
-    assert compiler.predicate_to_row_restriction(inexact_partial) == "`flag`"
+    assert (
+        predicate_to_row_restriction(inexact_partial, bq_types=_DEFAULT_BQ_TYPES)
+        == "`flag`"
+    )
 
 
 def test_is_in_series_excludes_float16_and_uint128() -> None:
@@ -4243,20 +4467,39 @@ def test_is_in_series_excludes_float16_and_uint128() -> None:
         warnings.simplefilter("ignore", DeprecationWarning)
         f16_expr = pl.col("f").is_in(pl.Series([0.1], dtype=pl.Float16))
         u128_expr = pl.col("i").is_in(pl.Series([1, 2], dtype=pl.UInt128))
-    assert compiler.predicate_to_row_restriction(f16_expr) == ""
-    assert compiler.predicate_to_row_restriction(u128_expr) == ""
+    assert predicate_to_row_restriction(f16_expr, bq_types=_DEFAULT_BQ_TYPES) == ""
+    assert predicate_to_row_restriction(u128_expr, bq_types=_DEFAULT_BQ_TYPES) == ""
 
     # Supported Float32/Int128 Series still compile (with Float32 rounded to binary32).
     expected_f32 = struct.unpack("<f", struct.pack("<f", 0.1))[0]
     assert (
-        compiler.predicate_to_row_restriction(
-            pl.col("f").is_in(pl.Series([0.1], dtype=pl.Float32))
+        predicate_to_row_restriction(
+            pl.col("f").is_in(pl.Series([0.1], dtype=pl.Float32)),
+            bq_types=_DEFAULT_BQ_TYPES,
         )
         == f"(`f` IN ({expected_f32!r}))"
     )
     assert (
-        compiler.predicate_to_row_restriction(
-            pl.col("i").is_in(pl.Series([1, 2], dtype=pl.Int128))
+        predicate_to_row_restriction(
+            pl.col("i").is_in(pl.Series([1, 2], dtype=pl.Int128)),
+            bq_types=_DEFAULT_BQ_TYPES,
         )
         == "(`i` IN (1, 2))"
     )
+
+
+def test_compile_predicate_requires_mapping_bq_types() -> None:
+    assert not hasattr(compiler, "predicate_to_row_restriction")
+    with pytest.raises(TypeError):
+        compiler.compile_predicate(pl.col("a") == 1)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        compiler.compile_predicate(pl.col("a") == 1, {"a": BQType.INT64})  # type: ignore[misc]
+    with pytest.raises(TypeError, match="Mapping"):
+        compiler.compile_predicate(pl.col("a") == 1, bq_types=None)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        compiler._json_expr_to_compiled_predicate({"Column": "a"})  # type: ignore[call-arg]
+    with pytest.raises(TypeError, match="Mapping"):
+        compiler._json_expr_to_compiled_predicate(
+            {"Column": "a"},
+            bq_types=[],  # type: ignore[arg-type]
+        )

@@ -65,7 +65,12 @@ def test_compile_query_plan_rejects_non_query_scan_leaf() -> None:
 
 def test_compile_query_plan_maintain_order_true_bypasses_pushdown() -> None:
     raw = "\n  SELECT a, b FROM t ORDER BY a;  \n"
-    scan = _scan(raw, maintain_order=True, explicit_schema=True)
+    scan = _scan(
+        raw,
+        maintain_order=True,
+        explicit_schema=True,
+        bq_types={"a": BQType.INT64, "b": BQType.STRING},
+    )
     # Include a superseded intermediate Project to verify normalization still runs.
     plan = Project(
         input=Filter(
@@ -564,20 +569,29 @@ def test_compile_query_plan_length_guard_tiers_and_utf8() -> None:
     assert c_unrewritten.degraded_reason is None
 
     # Tier 1: multi-byte UTF-8 boundary check (é is 2 bytes, 🦀 is 4 bytes)
-    scan = _scan("SELECT a, b, c FROM t", columns=("a", "b", "c"))
+    scan = _scan(
+        "SELECT a, b, c FROM t",
+        columns=("a", "b", "c"),
+        bq_types={"a": BQType.INT64, "b": BQType.STRING, "c": BQType.INT64},
+    )
+    scan_str_a = _scan(
+        "SELECT a, b, c FROM t",
+        columns=("a", "b", "c"),
+        bq_types={"a": BQType.STRING, "b": BQType.STRING, "c": BQType.INT64},
+    )
     pred_utf8 = pl.col("a") == "ééé"
-    c_fit = compile_query_plan(Filter(input=scan, predicate=pred_utf8))
+    c_fit = compile_query_plan(Filter(input=scan_str_a, predicate=pred_utf8))
     exact_len = len(c_fit.sql.encode("utf-8"))
     assert exact_len > len(c_fit.sql)  # confirm multi-byte UTF-8 inflation
     assert (
         compile_query_plan(
-            Filter(input=scan, predicate=pred_utf8), max_sql_bytes=exact_len
+            Filter(input=scan_str_a, predicate=pred_utf8), max_sql_bytes=exact_len
         ).degraded_reason
         is None
     )
     # One byte smaller degrades to Tier 4 verbatim fallback (no |> SELECT or |> LIMIT left)
     c_over = compile_query_plan(
-        Filter(input=scan, predicate=pred_utf8), max_sql_bytes=exact_len - 1
+        Filter(input=scan_str_a, predicate=pred_utf8), max_sql_bytes=exact_len - 1
     )
     assert c_over.degraded_reason == "sql_length_skipped_pushdown"
     assert c_over.sql == "SELECT a, b, c FROM t"
@@ -604,7 +618,7 @@ def test_compile_query_plan_length_guard_tiers_and_utf8() -> None:
     pred_tie = (pl.col("a") == "xx") & (pl.col("b") == "yy")
     keep_left = "SELECT a, b, c FROM t\n|> WHERE (`a` = 'xx')"
     c_tie = compile_query_plan(
-        Filter(input=scan, predicate=pred_tie),
+        Filter(input=scan_str_a, predicate=pred_tie),
         max_sql_bytes=len(keep_left.encode("utf-8")),
     )
     assert c_tie.degraded_reason == "sql_length_pruned_conjuncts"
@@ -612,7 +626,7 @@ def test_compile_query_plan_length_guard_tiers_and_utf8() -> None:
 
     # Tier 2 cross-filter tie-breaking: drops later Filter stage first
     plan_two_filters = Filter(
-        input=Filter(input=scan, predicate=pl.col("a") == "xx"),
+        input=Filter(input=scan_str_a, predicate=pl.col("a") == "xx"),
         predicate=pl.col("b") == "yy",
     )
     c_two_tie = compile_query_plan(
@@ -723,6 +737,7 @@ def test_query_executor_execute_logging_and_arguments(caplog) -> None:
         maintain_order=False,
         compression="zstd",
         use_query_cache=False,
+        bq_types={"a": BQType.INT64, "b": BQType.STRING, "c": BQType.INT64},
     )
     plan = build_io_source_plan(
         scan,
@@ -961,7 +976,7 @@ def test_compile_query_plan_inner_query_fast_path_and_large_conjunct_scaling() -
     many_expr = pl.all_horizontal(
         *[pl.col("a") == f"val_{i:04d}_" + "x" * 400 for i in range(2000)]
     )
-    scan = _scan("SELECT a FROM t", columns=("a",))
+    scan = _scan("SELECT a FROM t", columns=("a",), bq_types={"a": BQType.STRING})
     plan = Filter(input=scan, predicate=many_expr)
     t0 = time.perf_counter()
     compiled = compile_query_plan(plan, max_sql_bytes=100_000)
@@ -1067,3 +1082,114 @@ def test_query_executor_closes_exporter_on_post_export_error() -> None:
         tb = tb.tb_next
     assert execute_locals is not None
     assert execute_locals.get("lazyframe") is None
+
+
+def test_compile_query_plan_schema_aware_bq_types_and_logging(caplog) -> None:
+    # Empty bq_types fails closed on column filters (blocking downstream Slice),
+    # while keeping literal True exact so LIMIT 5 still pushes down.
+    empty_scan = _scan("SELECT a FROM t", columns=("a",), bq_types={})
+    c_fail_closed = compile_query_plan(
+        Slice(
+            input=Filter(input=empty_scan, predicate=pl.col("a") == 1),
+            offset=0,
+            length=5,
+        )
+    )
+    assert c_fail_closed.where_clauses == ()
+    assert c_fail_closed.pushed_slices == ()
+    assert c_fail_closed.rewritten is False
+
+    c_true = compile_query_plan(
+        Slice(
+            input=Filter(input=empty_scan, predicate=pl.lit(True)),
+            offset=0,
+            length=5,
+        )
+    )
+    assert c_true.where_clauses == ()
+    assert c_true.pushed_slices == ((0, 5),)
+    assert c_true.sql == "SELECT a FROM t\n|> LIMIT 5"
+
+    # Server JSON/GEOGRAPHY degrade string predicates while allowing IS NULL/IS NOT NULL;
+    # ARRAY IS NOT NULL degrades.
+    opaque_scan = _scan(
+        "SELECT payload, geo, tags FROM t",
+        columns=("payload", "geo", "tags"),
+        bq_types={
+            "payload": BQType.JSON,
+            "geo": BQType.GEOGRAPHY,
+            "tags": BQType.ARRAY,
+        },
+    )
+    for col in ("payload", "geo"):
+        assert (
+            compile_query_plan(
+                Filter(input=opaque_scan, predicate=pl.col(col) == "secret")
+            ).where_clauses
+            == ()
+        )
+        assert (
+            compile_query_plan(
+                Filter(
+                    input=opaque_scan,
+                    predicate=pl.col(col).str.contains("secret", literal=True),
+                )
+            ).where_clauses
+            == ()
+        )
+        assert compile_query_plan(
+            Filter(input=opaque_scan, predicate=pl.col(col).is_null())
+        ).where_clauses == (f"(`{col}` IS NULL)",)
+        assert compile_query_plan(
+            Filter(input=opaque_scan, predicate=pl.col(col).is_not_null())
+        ).where_clauses == (f"(`{col}` IS NOT NULL)",)
+
+    assert (
+        compile_query_plan(
+            Filter(input=opaque_scan, predicate=pl.col("tags").is_not_null())
+        ).where_clauses
+        == ()
+    )
+
+    # QueryExecutor emits one unchanged DEBUG summary line and datatypes emits one
+    # PII-safe DEBUG summary line when a filter degrades.
+    mock_arrow_client = MagicMock()
+    mock_arrow_client.read_query.return_value = MagicMock(name="exporter")
+    executor = QueryExecutor(mock_arrow_client)
+    caplog.clear()
+    with (
+        caplog.at_level(logging.DEBUG, logger="polars_bigquery.core.executors.query"),
+        caplog.at_level(
+            logging.DEBUG, logger="polars_bigquery.core.compiler.datatypes"
+        ),
+        patch(
+            "polars.scan_arrow_c_stream",
+            return_value=pl.LazyFrame(
+                {"payload": ['{"k": 1}'], "geo": ["POINT(0 0)"], "tags": [[1]]}
+            ),
+        ),
+    ):
+        list(
+            executor.execute(
+                Filter(input=opaque_scan, predicate=pl.col("payload") == "secret_val")
+            )
+        )
+    query_msgs = [
+        r.message
+        for r in caplog.records
+        if r.name == "polars_bigquery.core.executors.query"
+        and r.levelno == logging.DEBUG
+    ]
+    dt_msgs = [
+        r.message
+        for r in caplog.records
+        if r.name == "polars_bigquery.core.compiler.datatypes"
+        and r.levelno == logging.DEBUG
+    ]
+    assert len(query_msgs) == 1
+    assert "where_clauses=0" in query_msgs[0]
+    assert "degraded_reason=None" in query_msgs[0]
+    assert len(dt_msgs) == 1
+    assert "payload" not in dt_msgs[0]
+    assert "secret_val" not in dt_msgs[0]
+    assert "Eq:type_mismatch[JSON,STRING] x 1" in dt_msgs[0]

@@ -1,9 +1,9 @@
 # Schema-Aware Predicate Compiler (Minimal Type-Checking Pass)
 
 *   **Author:** @tswast
-*   **Status:** Draft
+*   **Status:** Implemented (PR 1A: [`#130`](https://github.com/pola-rs/polars-bigquery-client/pull/130); release-gating Follow-ups #1–#2 pending)
 *   **Created:** 2026-12-02
-*   **Last updated:** 2026-12-16
+*   **Last updated:** 2026-12-17
 *   **Related design docs:** [Row Predicate Pushdown](./polars_bigquery_scan_table_row_predicate_pushdown.md), [`Client.scan_query()`](./polars_bigquery_scan_query.md), [Linear `rewrite_boolean_when`](./polars_bigquery_boolean_when_rewriter.md), [Schema Mapping and Column Skipping](./polars_bigquery_schema_mapping_and_column_skipping.md)
 
 --------------------------------------------------------------------------------
@@ -19,7 +19,7 @@ Currently, the predicate compiler translates Polars expressions into GoogleSQL *
 
 A rewrite-free pass resolves the `400 INVALID_ARGUMENT` and silent row-drop failures below without adding SQL literal emitters or AST-synthesis complexity (see [Alternative C](#alternative-c-bundling-all-validation-and-lowering-into-one-1400-loc-pr) for a comparison against bundling validation and lowering into one ~1,400-LOC PR). Two limitations remain outside this pass: explicit `schema=` under load-as-storage mode ([trust boundary](#explicit-schema-and-load-as-storage-extension-mode-trust-boundary)) and collated `STRING` columns (a pre-existing limitation; see [Risks & Mitigations](#risks--mitigations)).
 
-Delivery is split across two sequential PRs (**PR 1A** for type-map propagation and unused-helper removal with no SQL behavior change; **PR 1B** for the validation pass, executor integration, and unit tests) with no public API changes. Public package release waits on the two release-gating follow-up PRs in [Future Improvements](#future-improvements) (see [Rollout & Rollback](#rollout--rollback) for PyPI upload-blocking and hotfix details).
+Delivery is split across two sequential PRs (**PR 1A**, [`#130`](https://github.com/pola-rs/polars-bigquery-client/pull/130), for type-map propagation and unused-helper removal with no SQL behavior change; **PR 1B** for the validation pass, executor integration, and unit tests) with no public API changes. Public package release waits on the two release-gating follow-up PRs in [Future Improvements](#future-improvements) (see [Rollout & Rollback](#rollout--rollback) for PyPI upload-blocking and hotfix details).
 
 *(Document-wide path convention: unless otherwise qualified, relative module paths live under `py-polars-bigquery/polars_bigquery/` and test paths live under `py-polars-bigquery/tests/`.)*
 
@@ -614,7 +614,7 @@ Execute these changes across two sequential PRs so reviewers can separate schema
 *   **Proposed Changes:**
     *   Import `BQType` from `polars_bigquery.core.types` and pass `bq_types={"n": BQType.INT64}` to `QueryScan(...)` in `test_scan_query_limit_and_executor_offset`.
 
-#### 10. [`py-polars-bigquery/polars_bigquery/core/compiler/_traversal.py`](../../py-polars-bigquery/polars_bigquery/core/compiler/_traversal.py), `py-polars-bigquery/polars_bigquery/core/compiler/_literals.py` (Create), [`py-polars-bigquery/polars_bigquery/core/compiler/rewriter/base.py`](../../py-polars-bigquery/polars_bigquery/core/compiler/rewriter/base.py), and [`py-polars-bigquery/polars_bigquery/core/compiler/parser/list_.py`](../../py-polars-bigquery/polars_bigquery/core/compiler/parser/list_.py) (Modify / Create — PR 1B)
+#### 10. [`py-polars-bigquery/polars_bigquery/core/compiler/_traversal.py`](../../py-polars-bigquery/polars_bigquery/core/compiler/_traversal.py), [`py-polars-bigquery/polars_bigquery/core/compiler/_literals.py`](../../py-polars-bigquery/polars_bigquery/core/compiler/_literals.py) (Create), [`py-polars-bigquery/polars_bigquery/core/compiler/rewriter/base.py`](../../py-polars-bigquery/polars_bigquery/core/compiler/rewriter/base.py), and [`py-polars-bigquery/polars_bigquery/core/compiler/parser/list_.py`](../../py-polars-bigquery/polars_bigquery/core/compiler/parser/list_.py) (Modify / Create — PR 1B)
 
 *   **Type / Scope:** Pure IR traversal helpers (`_traversal.py`), shared literal-typing helpers (`_literals.py`), Stage 3 re-export (`rewriter/base.py`), and Stage 1 list parsing (`parser/list_.py`). Stage 4 (`core/compiler/sql/list_.py`) is left untouched.
 *   **Rationale:** Keep `_traversal.py`, `rewriter/`, and `sql/` free of `core/types.py` and `polars` imports (preventing circular and cross-layer dependencies), skip traversing `Unsupported.operands` inside Stage 2 (`datatypes.py`), and maintain a single source of truth for homogeneous scalar `ListLiteral` validation across Stages 1 and 2 without coupling `core/compiler/ir/` to `core/types.py`.
@@ -630,7 +630,7 @@ Execute these changes across two sequential PRs so reviewers can separate schema
     *   **`rewriter/base.py`:** Add (and re-export) `from polars_bigquery.core.compiler._traversal import replace_children` (used locally by `rewrite_tree`, imported by `rewriter/boolean.py`, and called by `test_predicates.py`), removing the moved handlers and now-unused imports. Document in the module docstring that `rewriter/` operates on schema-free IR with zero `core/types.py` or `polars` imports (all schema-aware validation and future schema-dependent lowering stay in Stage 2 `datatypes.py`).
     *   **`parser/list_.py`:** Replace `_is_compatible_list_element` inside `construct_list_literal` with `list_literal_element_type(children)` from `core/compiler/_literals.py` (retaining `1 <= len(children) <= MAX_IN_LIST_ELEMENTS` and `parse_ipc_series_to_list_literal`), remove the now-unused `math` and `NullLiteral` imports, and narrow `tuple(children)` to `tuple[Literal, ...]` via `typing.cast` when constructing `ListLiteral`.
 
-#### 11. `py-polars-bigquery/polars_bigquery/core/compiler/datatypes.py` (Create — PR 1B)
+#### 11. [`py-polars-bigquery/polars_bigquery/core/compiler/datatypes.py`](../../py-polars-bigquery/polars_bigquery/core/compiler/datatypes.py) (Create — PR 1B)
 
 *   **Type / Scope:** New compiler Stage 2 validation module (named `datatypes.py` to avoid shadowing stdlib `typing`).
 *   **Rationale:** Implement the rewrite-free, iterative schema validation pass between `json_to_ir` and `rewrite_ir`.
@@ -670,7 +670,7 @@ Execute these changes across two sequential PRs so reviewers can separate schema
         | `IsNull`, `IsNotNull` (2) | `child.has_unsupported` -> silent `_UNSUPPORTED_SLOT`; `child.tag is NULL` or `child.tag is ARRAY` -> `type_mismatch`. | `(child.tag,)` | `(BOOL, False, False)` |
         | `Coalesce`, `FillNull` (2) | `not children` -> `type_mismatch`; any `c.has_unsupported` -> silent `_UNSUPPORTED_SLOT`; any `c.tag is NULL` -> `type_mismatch`; fold concrete `child_tags` left-to-right with `_resolve_implicit_cast(..., implicit_casts=_COMMON_SUPERTYPE_CASTS)` starting from `acc = _resolve_implicit_cast(child_tags[0], child_tags[0], ...)` (degrading single/leading opaque) -> `type_mismatch` on `None`. | Empty: `()`; `NULL`: `(NULL,)`; leading opaque: `(child_tags[0],)`; pair mismatch: `(acc, bad_tag)` | `(acc, False, any(c.can_be_nan for c in children))` |
         | `Ternary` (1) ([6-case rule](#ternarypred-truthy-falsy-6-case-rule)) | Predicate: `pred.tag not in (BOOL, UNSUPPORTED)` -> `type_mismatch`. Branches: Case 1 (either branch opaque) -> `type_mismatch`; Case 2 (both `UNSUPPORTED`) and Case 5 (one `UNSUPPORTED`, one non-`BOOL` concrete scalar) -> silent `_UNSUPPORTED_SLOT`; Case 3 (both `NULL`) and Case 4 (one `UNSUPPORTED`, one `BOOL`/`NULL`) -> keep; Case 6 (concrete non-opaque, or one concrete + `NULL`): if either branch is a non-`BOOL` concrete scalar and `any_unsup` -> silent `_UNSUPPORTED_SLOT` (checked *before* cast resolution so a speculative Case 4 `BOOL` tag does not trigger a spurious `STRING`/`BOOL` `type_mismatch` log); else adopt single concrete tag (if other is `NULL`) or call `_resolve_implicit_cast(truthy.tag, falsy.tag, implicit_casts=_COMMON_SUPERTYPE_CASTS)` -> `type_mismatch` if `None`. | Bad predicate: `(pred.tag,)`; Case 1: `(first_opaque_tag,)`; Case 6 mismatch: `(truthy.tag, falsy.tag)` | Case 3: `(NULL, any_unsup, False)`; Case 4: `(BOOL, True, False)`; Case 6 `BOOL`: `(BOOL, any_unsup, False)`; Case 6 non-`BOOL`: `(resolved, False, truthy.can_be_nan or falsy.can_be_nan)` |
-        | `When` (1; explicitly registered via `@_validate_node.register(When)`, sharing the fail-closed default) | `type_mismatch`. | `()` | — (always `_UNSUPPORTED_SLOT`) |
+        | `When` (1; explicitly registered via `_validate_node.register(When, _validate_node.dispatch(object))`, sharing the fail-closed default) | `type_mismatch`. | `()` | — (always `_UNSUPPORTED_SLOT`) |
         | `Eq`, `NotEq`, `Gt`, `GtEq`, `Lt`, `LtEq` (6) ([4-case rule](#rewrite-free-float64-comparison-4-case-rule)) | Either `has_unsupported` -> silent `_UNSUPPORTED_SLOT`; either `tag is NULL` or `(resolved := _resolve_implicit_cast(l.tag, r.tag, implicit_casts=_COMMON_SUPERTYPE_CASTS)) is None` -> `type_mismatch`; `resolved is FLOAT64` degraded by the 4-case rule -> `float64_comparison`. | `(l.tag, r.tag)` | `(BOOL, False, False)` |
         | `IsIn` (1) | `l.has_unsupported or r.has_unsupported` -> silent `_UNSUPPORTED_SLOT`; `l.tag is NULL` or `l.tag in OPAQUE_BQ_TYPES` or `not isinstance(r.expr, ListLiteral)` or `(elem_type := list_literal_element_type(r.expr.values)) is None` -> `type_mismatch`; `_resolve_implicit_cast(l.tag, elem_type, implicit_casts=_IS_IN_IMPLICIT_CASTS) is None` -> `type_mismatch`. | Bad LHS / list: `(l.tag,)`; cast mismatch: `(l.tag, elem_type)` | `(BOOL, False, False)` |
         | `IsNan`, `IsNotNan`, `IsInfinite`, `IsFinite` (4) | `child.has_unsupported` -> silent `_UNSUPPORTED_SLOT`; `child.tag not in (FLOAT64, INT64)` -> `type_mismatch`. | `(child.tag,)` | `(BOOL, False, False)` |
@@ -717,7 +717,7 @@ Execute these changes across two sequential PRs so reviewers can separate schema
 *   **Proposed Changes:**
     *   Add `"Private :: Do Not Upload"` to `[project].classifiers` next to a `# NOTE(release):` comment stating that public release waits for Follow-up #1 (`FLOAT64` `NaN` comparison lowering) and Follow-up #2 (live BigQuery system tests and `docs/source/api/predicate-pushdown.md`), and that both the classifier and note are removed once those PRs merge.
 
-#### 17. `py-polars-bigquery/tests/unit/core/test_compiler_datatypes.py` (Create — PR 1B)
+#### 17. [`py-polars-bigquery/tests/unit/core/test_compiler_datatypes.py`](../../py-polars-bigquery/tests/unit/core/test_compiler_datatypes.py) (Create — PR 1B)
 
 *   **Type / Scope:** Dedicated unit test suite for `core/compiler/datatypes.py` and `core/compiler/_literals.py` (avoids growing the 4,262-line `test_predicates.py`).
 *   **Rationale:** Verify every concrete IR subclass, implicit-cast rule, shared `ListLiteral` validation, partial-pushdown interaction, live-verified BigQuery/Polars parity rule, non-recursive handling of deep expression trees, and bounded PII-safe `DEBUG` logging.

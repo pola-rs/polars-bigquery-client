@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 import io
-import math
 from collections.abc import Iterator, Sequence
-from typing import Any
+from typing import Any, cast
 
 import polars as pl
 
+from polars_bigquery.core.compiler._literals import list_literal_element_type
 from polars_bigquery.core.compiler.ir.base import (
     Expr,
     Literal,
-    NullLiteral,
     Unsupported,
 )
 from polars_bigquery.core.compiler.ir.boolean import BoolLiteral
@@ -47,31 +46,15 @@ _DATETIME_UNIT_NAMES: dict[str, str] = {
 }
 
 
-def _is_compatible_list_element(candidate: Literal, first: Literal) -> bool:
-    """Verify that `candidate` is a valid, BigQuery-homogeneous scalar relative to `first`."""
-    if isinstance(candidate, (NullLiteral, ListLiteral)):
-        return False
-    if isinstance(candidate, FloatLiteral) and math.isnan(candidate.value):
-        return False
-    if type(candidate) is not type(first):
-        return False
-    if isinstance(candidate, TimestampLiteral) and isinstance(first, TimestampLiteral):
-        return (candidate.tz is None) == (first.tz is None)
-    return True
-
-
 def construct_list_literal(children: Sequence[Expr]) -> Expr:
     """Validate parsed child `Expr`s and construct a homogeneous `ListLiteral`."""
-    if not children or len(children) > MAX_IN_LIST_ELEMENTS:
+    if (
+        not children
+        or len(children) > MAX_IN_LIST_ELEMENTS
+        or list_literal_element_type(children) is None
+    ):
         return Unsupported()
-    parsed_literals: list[Literal] = []
-    for ir_elem in children:
-        if not isinstance(ir_elem, Literal) or not _is_compatible_list_element(
-            ir_elem, parsed_literals[0] if parsed_literals else ir_elem
-        ):
-            return Unsupported()
-        parsed_literals.append(ir_elem)
-    return ListLiteral(values=tuple(parsed_literals))
+    return ListLiteral(values=cast(tuple[Literal, ...], tuple(children)))
 
 
 def parse_ipc_series_to_list_literal(raw_bytes: bytes) -> Expr:
