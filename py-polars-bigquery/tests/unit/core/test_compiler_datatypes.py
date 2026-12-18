@@ -74,6 +74,7 @@ from polars_bigquery.core.compiler.parser.list_ import construct_list_literal
 from polars_bigquery.core.compiler.rewriter import rewrite_ir
 from polars_bigquery.core.compiler.sql import compile_ir_conjuncts_to_sql
 from polars_bigquery.core.types import OPAQUE_BQ_TYPES, BQType
+from polars_expressions_testing import unsupported
 
 _DATATYPES_LOGGER = "polars_bigquery.core.compiler.datatypes"
 _ALL_BQ_TYPES = tuple(BQType)
@@ -88,6 +89,10 @@ def _compile_ir(
     rewritten = rewrite_ir(validated)
     conjuncts, is_exact = compile_ir_conjuncts_to_sql(rewritten)
     return compiler.CompiledPredicate(conjuncts=conjuncts, is_exact=is_exact)
+
+
+def _unsupported_expr(name: str = "x") -> pl.Expr:
+    return unsupported(pl.col(name)) > 0
 
 
 def _collect_concrete_ir_subclasses() -> set[type[Expr]]:
@@ -159,6 +164,11 @@ def test_non_bq_type_column_value_raises_type_error(bad_value) -> None:
     with pytest.raises(TypeError, match="BQType"):
         validate_ir_types(
             Eq(Column("a"), IntLiteral(1)),
+            bq_types={"a": bad_value},  # type: ignore[dict-item]
+        )
+    with pytest.raises(TypeError, match="BQType"):
+        compiler.compile_predicate(
+            pl.col("a") == 1,
             bq_types={"a": bad_value},  # type: ignore[dict-item]
         )
 
@@ -393,7 +403,22 @@ def test_bitwise_roots_and_post_rewrite_null_guards() -> None:
         "s": BQType.STRING,
         "j": BQType.JSON,
         "arr": BQType.ARRAY,
+        "b": BQType.INT64,
     }
+    for expr in (
+        (pl.col("i") & 1) == 1,
+        (pl.col("i") | 1) == 1,
+        ~pl.col("i"),
+        pl.lit(True) | pl.col("i"),
+        pl.lit(False) & pl.col("i"),
+        pl.col("i"),
+        pl.col("s"),
+        pl.col("j"),
+        pl.col("arr"),
+    ):
+        compiled = compiler.compile_predicate(expr, bq_types=bq_types)
+        assert compiled == compiler.CompiledPredicate((), False), expr
+
     for raw_root in (
         NullLiteral(),
         ListLiteral(values=(IntLiteral(1),)),
@@ -408,6 +433,22 @@ def test_bitwise_roots_and_post_rewrite_null_guards() -> None:
         assert _compile_ir(raw_root, bq_types=bq_types) == compiler.CompiledPredicate(
             (), False
         )
+
+    assert compiler.compile_predicate(
+        pl.lit(True) & pl.lit(None), bq_types=bq_types
+    ) == compiler.CompiledPredicate((), False)
+    assert compiler.compile_predicate(
+        pl.lit(True) & pl.when(pl.col("b") == 2).then(None), bq_types=bq_types
+    ) == compiler.CompiledPredicate((), False)
+
+    assert compiler.compile_predicate(
+        (pl.lit(True) & pl.lit(None)) | (pl.lit(True) & pl.lit(None)),
+        bq_types=bq_types,
+    ) == compiler.CompiledPredicate(("(NULL OR NULL)",), True)
+    assert compiler.compile_predicate(
+        ((pl.lit(True) & pl.lit(None)) & (pl.lit(True) & pl.lit(None))).is_null(),
+        bq_types=bq_types,
+    ) == compiler.CompiledPredicate(("((NULL AND NULL) IS NULL)",), True)
 
 
 def test_boolean_partial_pushdown_and_null_combinations(caplog) -> None:
@@ -535,12 +576,8 @@ def test_ternary_six_cases_and_when_degradation(caplog) -> None:
     assert caplog.messages == []
 
     # Case 3: both NULL -> root non_bool_root, compiles to ""
-    assert _compile_ir(
-        Ternary(
-            a_eq_1,
-            NullLiteral(),
-            Ternary(b_eq_2, NullLiteral(), NullLiteral()),
-        ),
+    assert compiler.compile_predicate(
+        pl.when(pl.col("a") == 1).then(None).when(pl.col("b") == 2).then(None),
         bq_types=bq_types,
     ) == compiler.CompiledPredicate((), False)
 
@@ -575,7 +612,32 @@ def test_ternary_six_cases_and_when_degradation(caplog) -> None:
         )
     assert caplog.messages == []
 
+    # Nested Case 3 and Case 6 non-BOOL chains: no synthetic STRING/BOOL mismatch
+    for expr in (
+        pl.when(pl.col("a") == 1)
+        .then(pl.lit("ok"))
+        .when(_unsupported_expr())
+        .then(None)
+        == "ok",
+        pl.when(pl.col("a") == 1)
+        .then(pl.lit("ok"))
+        .when(pl.col("b") == 2)
+        .then(_unsupported_expr())
+        .otherwise(None)
+        == "ok",
+    ):
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger=_DATATYPES_LOGGER):
+            compiled = compiler.compile_predicate(expr, bq_types=bq_types)
+        assert compiled == compiler.CompiledPredicate((), False)
+        assert caplog.messages == []
+
     # Boolean chain with Case 3 inner NULL + unsupported preserves has_unsupported=True
+    bool_chain = (
+        pl.when(pl.col("a") == 1).then(True).when(_unsupported_expr()).then(None)
+    )
+    compiled_bool_chain = compiler.compile_predicate(bool_chain, bq_types=bq_types)
+    assert compiled_bool_chain.is_exact is False
     caplog.clear()
     with caplog.at_level(logging.DEBUG, logger=_DATATYPES_LOGGER):
         assert (
@@ -594,17 +656,11 @@ def test_ternary_six_cases_and_when_degradation(caplog) -> None:
     assert caplog.messages == []
 
     # Valid wrapped non-BOOL chain with all-NULL inner tail keeps CASE WHEN
-    compiled_wrapped = _compile_ir(
-        Eq(
-            Ternary(
-                a_eq_1,
-                StringLiteral("ok"),
-                Ternary(b_eq_2, NullLiteral(), NullLiteral()),
-            ),
-            StringLiteral("ok"),
-        ),
-        bq_types=bq_types,
+    valid_wrapped = (
+        pl.when(pl.col("a") == 1).then(pl.lit("ok")).when(pl.col("b") == 2).then(None)
+        == "ok"
     )
+    compiled_wrapped = compiler.compile_predicate(valid_wrapped, bq_types=bq_types)
     assert compiled_wrapped.is_exact is True
     assert "CASE WHEN" in compiled_wrapped.sql
 
@@ -649,18 +705,18 @@ def test_opaque_types_and_date_datetime_implicit_casting() -> None:
         "flag": BQType.BOOL,
     }
     for col in ("j", "g", "st"):
-        assert _compile_ir(
-            IsNull(Column(col)), bq_types=bq_types
+        assert compiler.compile_predicate(
+            pl.col(col).is_null(), bq_types=bq_types
         ) == compiler.CompiledPredicate((f"(`{col}` IS NULL)",), True)
-        assert _compile_ir(
-            IsNotNull(Column(col)), bq_types=bq_types
+        assert compiler.compile_predicate(
+            pl.col(col).is_not_null(), bq_types=bq_types
         ) == compiler.CompiledPredicate((f"(`{col}` IS NOT NULL)",), True)
 
-    assert _compile_ir(
-        IsNull(Column("arr")), bq_types=bq_types
+    assert compiler.compile_predicate(
+        pl.col("arr").is_null(), bq_types=bq_types
     ) == compiler.CompiledPredicate((), False)
-    assert _compile_ir(
-        IsNotNull(Column("arr")), bq_types=bq_types
+    assert compiler.compile_predicate(
+        pl.col("arr").is_not_null(), bq_types=bq_types
     ) == compiler.CompiledPredicate((), False)
     assert (
         validate_ir_types(
@@ -668,6 +724,20 @@ def test_opaque_types_and_date_datetime_implicit_casting() -> None:
         )
         == Unsupported()
     )
+
+    for col in ("j", "g", "st", "arr"):
+        for expr in (
+            pl.col(col) == "x",
+            pl.col(col) == pl.col(col),
+            pl.col(col).is_in(["x"]),
+            pl.col(col).str.contains("x", literal=True),
+            pl.coalesce([pl.col(col), pl.col(col)]) == "x",
+            pl.col(col).fill_null("x") == "x",
+            pl.when(pl.col("flag")).then(pl.col(col)).otherwise(None) == "x",
+        ):
+            assert compiler.compile_predicate(
+                expr, bq_types=bq_types
+            ) == compiler.CompiledPredicate((), False), (col, expr)
 
     # DATE + DATETIME implicit casting across comparisons, Coalesce, FillNull, Ternary
     for cmp_cls in _ALL_COMPARISON_CLASSES:
@@ -820,11 +890,11 @@ def test_float_predicates_fill_null_string_ops_and_is_in(caplog) -> None:
             else:
                 assert res == Unsupported()
 
-    # FillNull on compatible non-opaque scalars (and NULL fallback degradation)
+    # fill_null(strategy="zero"|"one") accepts only INT64, FLOAT64, NUMERIC
     for bq_type in _ALL_BQ_TYPES:
-        for fill_val in (0, 1):
-            compiled = _compile_ir(
-                Eq(FillNull(Column("c"), IntLiteral(fill_val)), IntLiteral(0)),
+        for strategy in ("zero", "one"):
+            compiled = compiler.compile_predicate(
+                pl.col("c").fill_null(strategy=strategy) == 0,  # type: ignore[arg-type]
                 bq_types={"c": bq_type},
             )
             if bq_type in (BQType.INT64, BQType.FLOAT64, BQType.NUMERIC):
@@ -832,16 +902,16 @@ def test_float_predicates_fill_null_string_ops_and_is_in(caplog) -> None:
             else:
                 assert compiled == compiler.CompiledPredicate((), False)
 
+    # Value-based FillNull on compatible non-opaque scalars
     assert (
-        _compile_ir(
-            Eq(FillNull(Column("s"), StringLiteral("fallback")), StringLiteral("x")),
-            bq_types={"s": BQType.STRING},
+        compiler.compile_predicate(
+            pl.col("s").fill_null("fallback") == "x", bq_types={"s": BQType.STRING}
         ).is_exact
         is True
     )
     assert (
-        _compile_ir(
-            Eq(FillNull(Column("b"), BoolLiteral(False)), BoolLiteral(True)),
+        compiler.compile_predicate(
+            pl.col("b").fill_null(False) == True,
             bq_types={"b": BQType.BOOL},
         ).is_exact
         is True
@@ -911,6 +981,14 @@ def test_float_predicates_fill_null_string_ops_and_is_in(caplog) -> None:
         )
         == Unsupported()
     )
+
+    # Stage 1 degrades is_in([]) and is_in([1.0, nan]) -> Stage 2 propagates silently
+    for expr in (pl.col("a").is_in([]), pl.col("a").is_in([1.0, float("nan")])):
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger=_DATATYPES_LOGGER):
+            compiled = compiler.compile_predicate(expr, bq_types={"a": BQType.FLOAT64})
+        assert compiled == compiler.CompiledPredicate((), False)
+        assert caplog.messages == []
 
 
 def test_case_sensitivity_deep_trees_and_operand_pruning(caplog) -> None:

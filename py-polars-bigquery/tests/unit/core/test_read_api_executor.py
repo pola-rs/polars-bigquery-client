@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping
+from datetime import date
 from unittest.mock import MagicMock, patch
 
 import arrow_bigquery
@@ -738,3 +740,121 @@ def test_read_api_executor_max_stream_count_boundaries() -> None:
             assert kwargs.get("max_stream_count") == expected_max_streams, (
                 f"wrong cap for {label}"
             )
+
+
+def test_compile_read_api_plan_server_bq_types_precedence_over_load_as_storage(
+    caplog,
+) -> None:
+    scan = _tscan(
+        {
+            "payload": pl.String(),
+            "geo": pl.String(),
+            "tags": pl.List(pl.Int64()),
+            "st": pl.Struct({"k": pl.String()}),
+            "_PARTITIONDATE": pl.Date(),
+        },
+        bq_types={
+            "payload": BQType.JSON,
+            "geo": BQType.GEOGRAPHY,
+            "tags": BQType.ARRAY,
+            "st": BQType.STRUCT,
+            "_PARTITIONDATE": BQType.DATE,
+        },
+    )
+
+    # String comparison on JSON payload degrades despite pl.String() Polars schema.
+    assert (
+        compile_read_api_plan(
+            Filter(input=scan, predicate=pl.col("payload") == "secret_val")
+        ).row_restriction
+        == ""
+    )
+
+    # IS NULL / IS NOT NULL push for JSON, GEOGRAPHY, STRUCT and degrade for ARRAY.
+    for col in ("payload", "geo", "st"):
+        assert (
+            compile_read_api_plan(
+                Filter(input=scan, predicate=pl.col(col).is_null())
+            ).row_restriction
+            == f"(`{col}` IS NULL)"
+        )
+        assert (
+            compile_read_api_plan(
+                Filter(input=scan, predicate=pl.col(col).is_not_null())
+            ).row_restriction
+            == f"(`{col}` IS NOT NULL)"
+        )
+    assert (
+        compile_read_api_plan(
+            Filter(input=scan, predicate=pl.col("tags").is_null())
+        ).row_restriction
+        == ""
+    )
+    assert (
+        compile_read_api_plan(
+            Filter(input=scan, predicate=pl.col("tags").is_not_null())
+        ).row_restriction
+        == ""
+    )
+
+    # _PARTITIONDATE pushes alongside degraded payload predicate.
+    combined = compile_read_api_plan(
+        Filter(
+            input=scan,
+            predicate=(pl.col("_PARTITIONDATE") == date(2026, 1, 1))
+            & (pl.col("payload") == "{}"),
+        )
+    )
+    assert (
+        combined.row_restriction
+        == "(`_PARTITIONDATE` = DATE(TIMESTAMP_SECONDS(20454 * 86400)))"
+    )
+
+    # ReadApiExecutor keeps its single DEBUG summary line and emits no PII.
+    mock_arrow_client = MagicMock()
+    mock_arrow_client.read_table.return_value = MagicMock(name="exporter")
+    executor = ReadApiExecutor(mock_arrow_client)
+    caplog.clear()
+    with (
+        caplog.at_level(
+            logging.DEBUG, logger="polars_bigquery.core.executors.read_api"
+        ),
+        caplog.at_level(
+            logging.DEBUG, logger="polars_bigquery.core.compiler.datatypes"
+        ),
+        patch(
+            "polars.scan_arrow_c_stream",
+            return_value=pl.LazyFrame(
+                {
+                    "payload": ["{}"],
+                    "geo": ["POINT(0 0)"],
+                    "tags": [[1]],
+                    "st": [{"k": "v"}],
+                    "_PARTITIONDATE": [date(2026, 1, 1)],
+                }
+            ),
+        ),
+    ):
+        list(
+            executor.execute(
+                Filter(input=scan, predicate=pl.col("payload") == "secret_val")
+            )
+        )
+    read_api_msgs = [
+        r.message
+        for r in caplog.records
+        if r.name == "polars_bigquery.core.executors.read_api"
+        and r.levelno == logging.DEBUG
+    ]
+    dt_msgs = [
+        r.message
+        for r in caplog.records
+        if r.name == "polars_bigquery.core.compiler.datatypes"
+        and r.levelno == logging.DEBUG
+    ]
+    assert len(read_api_msgs) == 1
+    assert "row_restriction_bytes=0" in read_api_msgs[0]
+    assert "degraded_reason=None" in read_api_msgs[0]
+    assert len(dt_msgs) == 1
+    assert "payload" not in dt_msgs[0]
+    assert "secret_val" not in dt_msgs[0]
