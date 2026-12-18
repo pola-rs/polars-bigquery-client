@@ -1,92 +1,21 @@
+"""Shared iterative rewriting helpers for Stage 3 (`rewriter/`).
+
+Modules under `rewriter/` operate strictly on schema-free IR with zero
+`polars_bigquery.core.types` or `polars` imports. All schema-aware validation
+and future schema-dependent lowering stay in Stage 2
+(`polars_bigquery.core.compiler.datatypes`).
+"""
+
 from __future__ import annotations
 
 import collections
-import dataclasses
-import functools
 from collections.abc import Callable
 
-from polars_bigquery.core.compiler.ir.base import (
-    BinaryExpr,
-    Expr,
-    TernaryExpr,
-    UnaryExpr,
-    Unsupported,
-    VariadicExpr,
-)
+from polars_bigquery.core.compiler._traversal import replace_children
+from polars_bigquery.core.compiler.ir.base import Expr
 
 NodeRewriterFunc = Callable[[Expr], Expr]
 RewriterFunc = Callable[[Expr], Expr]
-
-
-@functools.singledispatch
-def replace_children(node: Expr, children: tuple[Expr, ...]) -> Expr:
-    """Return a copy of `node` with its children replaced by `children`."""
-    if not children:
-        return node
-    msg = f"Cannot replace children on leaf or unhandled IR node: {node!r}"
-    raise TypeError(msg)
-
-
-@replace_children.register
-def replace_unary_children(node: UnaryExpr, children: tuple[Expr, ...]) -> Expr:
-    """Return a copy of a `UnaryExpr` node with its single child replaced."""
-    if len(children) != 1:
-        msg = f"UnaryExpr requires exactly 1 child, got {len(children)}"
-        raise ValueError(msg)
-    if children[0] is node.expr:
-        return node
-    return dataclasses.replace(node, expr=children[0])
-
-
-@replace_children.register
-def replace_binary_children(node: BinaryExpr, children: tuple[Expr, ...]) -> Expr:
-    """Return a copy of a `BinaryExpr` node with its two children replaced."""
-    if len(children) != 2:
-        msg = f"BinaryExpr requires exactly 2 children, got {len(children)}"
-        raise ValueError(msg)
-    if children[0] is node.left and children[1] is node.right:
-        return node
-    return dataclasses.replace(node, left=children[0], right=children[1])
-
-
-@replace_children.register
-def replace_variadic_children(node: VariadicExpr, children: tuple[Expr, ...]) -> Expr:
-    """Return a copy of a `VariadicExpr` node with its operands replaced."""
-    if not children:
-        msg = "VariadicExpr requires at least 1 child, got 0"
-        raise ValueError(msg)
-    if len(children) == len(node.operands) and all(
-        new_c is old_c for new_c, old_c in zip(children, node.operands, strict=False)
-    ):
-        return node
-    return dataclasses.replace(node, operands=children)
-
-
-@replace_children.register
-def replace_ternary_children(node: TernaryExpr, children: tuple[Expr, ...]) -> Expr:
-    """Return a copy of a `TernaryExpr` node with its three children replaced."""
-    if len(children) != 3:
-        msg = f"TernaryExpr requires exactly 3 children, got {len(children)}"
-        raise ValueError(msg)
-    if (
-        children[0] is node.predicate
-        and children[1] is node.truthy
-        and children[2] is node.falsy
-    ):
-        return node
-    return dataclasses.replace(
-        node, predicate=children[0], truthy=children[1], falsy=children[2]
-    )
-
-
-@replace_children.register
-def replace_unsupported_children(node: Unsupported, children: tuple[Expr, ...]) -> Expr:
-    """Return a copy of an `Unsupported` node with its operands replaced."""
-    if len(children) == len(node.operands) and all(
-        new_c is old_c for new_c, old_c in zip(children, node.operands, strict=False)
-    ):
-        return node
-    return dataclasses.replace(node, operands=children)
 
 
 def _apply_node_rewriter(node: Expr, node_rewriter: NodeRewriterFunc) -> Expr:
@@ -138,3 +67,11 @@ def rewrite_tree(root: Expr, node_rewriter: NodeRewriterFunc) -> Expr:
             nodes[idx] = _apply_node_rewriter(reconstructed, node_rewriter)
 
     return nodes[0]
+
+
+__all__ = [
+    "NodeRewriterFunc",
+    "RewriterFunc",
+    "replace_children",
+    "rewrite_tree",
+]
