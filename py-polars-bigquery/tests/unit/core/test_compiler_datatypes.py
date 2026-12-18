@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import ast
 import dataclasses
 import datetime
 import decimal
 import logging
 import math
+import pathlib
+import types
 from collections.abc import Mapping
+from unittest.mock import patch
 
 import polars as pl
 import pytest
@@ -130,6 +134,28 @@ def test_non_mapping_bq_types_raises_type_error(bad_bq_types) -> None:
         validate_ir_types(BoolLiteral(True), bq_types=bad_bq_types)
     with pytest.raises(TypeError, match="Mapping"):
         compiler.compile_predicate(pl.col("a") == 1, bq_types=bad_bq_types)
+    # Must raise before predicate serialization/parsing so errors cannot mask TypeError.
+    with (
+        patch.object(
+            pl.expr.expr.ExprMetaNameSpace,
+            "serialize",
+            side_effect=pl.exceptions.ComputeError("cannot serialize UDF"),
+        ) as mock_serialize,
+        pytest.raises(TypeError, match="Mapping"),
+    ):
+        compiler.compile_predicate(pl.col("a") == 1, bq_types=bad_bq_types)
+    mock_serialize.assert_not_called()
+    with (
+        patch.object(
+            compiler,
+            "json_to_ir",
+            side_effect=AssertionError("json_to_ir should not run"),
+        ),
+        pytest.raises(TypeError, match="Mapping"),
+    ):
+        compiler._json_expr_to_compiled_predicate(
+            {"Column": "a"}, bq_types=bad_bq_types
+        )
 
 
 @pytest.mark.parametrize("bad_value", ["INT64", None, 1, pl.Int64])
@@ -144,6 +170,78 @@ def test_non_bq_type_column_value_raises_type_error(bad_value) -> None:
             pl.col("a") == 1,
             bq_types={"a": bad_value},  # type: ignore[dict-item]
         )
+
+
+def _collect_imported_modules(
+    path: pathlib.Path, package_root: pathlib.Path
+) -> set[str]:
+    rel_parts = path.relative_to(package_root.parent).with_suffix("").parts
+    pkg_parts = rel_parts[:-1]
+    imported: set[str] = set()
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                base_parts = pkg_parts[: len(pkg_parts) - (node.level - 1)]
+                if node.module:
+                    base_parts = (*base_parts, *node.module.split("."))
+                base = ".".join(base_parts)
+            else:
+                base = node.module or ""
+            if base:
+                imported.add(base)
+            for alias in node.names:
+                if alias.name != "*":
+                    imported.add(f"{base}.{alias.name}" if base else alias.name)
+    return imported
+
+
+def test_compiler_import_boundaries_and_frozen_cast_tables() -> None:
+    assert compiler.__file__ is not None
+    compiler_root = pathlib.Path(compiler.__file__).resolve().parent
+    package_root = compiler_root.parent.parent
+
+    schema_free_files = [
+        compiler_root / "_traversal.py",
+        *(compiler_root / "ir").rglob("*.py"),
+        *(compiler_root / "rewriter").rglob("*.py"),
+        *(compiler_root / "sql").rglob("*.py"),
+    ]
+    assert len(schema_free_files) > 4
+    forbidden_prefixes = ("polars", "polars_bigquery.core.types")
+    for path in schema_free_files:
+        imported = _collect_imported_modules(path, package_root)
+        violations = sorted(
+            mod
+            for mod in imported
+            if any(
+                mod == prefix or mod.startswith(f"{prefix}.")
+                for prefix in forbidden_prefixes
+            )
+        )
+        assert not violations, f"{path} imported forbidden module(s): {violations}"
+
+    literals_module = "polars_bigquery.core.compiler._literals"
+    literals_importers = {
+        path
+        for path in package_root.rglob("*.py")
+        if any(
+            mod == literals_module or mod.startswith(f"{literals_module}.")
+            for mod in _collect_imported_modules(path, package_root)
+        )
+    }
+    assert literals_importers == {
+        compiler_root / "parser" / "list_.py",
+        compiler_root / "datatypes.py",
+    }
+
+    for table in (_COMMON_SUPERTYPE_CASTS, _IS_IN_IMPLICIT_CASTS):
+        assert isinstance(table, types.MappingProxyType)
+        with pytest.raises(TypeError):
+            table[(BQType.BOOL, BQType.INT64)] = BQType.INT64  # type: ignore[index]
 
 
 def test_implicit_cast_14x14_matrices() -> None:
@@ -863,13 +961,18 @@ def test_float_predicates_fill_null_string_ops_and_is_in(caplog) -> None:
             )
             == Unsupported()
         )
-    assert (
-        validate_ir_types(
-            IsIn(Column("a"), Column("arr")),
-            bq_types={"a": BQType.INT64, "arr": BQType.ARRAY},
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger=_DATATYPES_LOGGER):
+        assert (
+            validate_ir_types(
+                IsIn(Column("a"), Column("arr")),
+                bq_types={"a": BQType.INT64, "arr": BQType.ARRAY},
+            )
+            == Unsupported()
         )
-        == Unsupported()
-    )
+    assert caplog.messages == [
+        "Predicate type validation degraded 1 node(s): IsIn:type_mismatch[INT64,ARRAY] x 1"
+    ]
     assert (
         validate_ir_types(
             IsIn(NullLiteral(), ListLiteral(values=(IntLiteral(1),))),
@@ -909,21 +1012,54 @@ def test_case_sensitivity_deep_trees_and_operand_pruning(caplog) -> None:
     assert isinstance(norm, Unsupported) and norm.operands == ()
     assert caplog.messages == []
 
-    # 2,500-deep And chain
+    # 2,500-deep And chain (unchanged -> identity fast path)
     deep_and: Expr = Eq(Column("id"), IntLiteral(1))
     for _ in range(2_500):
         deep_and = And(deep_and, Eq(Column("id"), IntLiteral(1)))
-    assert validate_ir_types(deep_and, bq_types={"id": BQType.INT64}) == deep_and
+    assert validate_ir_types(deep_and, bq_types={"id": BQType.INT64}) is deep_and
 
-    # 2,500-deep Ternary chain
+    # 2,500-deep And chain with a pruned leaf (forces full spine rebuild; checked
+    # iteratively so Python's recursive dataclass __eq__ is never invoked).
+    sibling = Eq(Column("id"), IntLiteral(1))
+    deep_and_unsup: Expr = Unsupported(operands=(Column("secret_col"),))
+    for _ in range(2_500):
+        deep_and_unsup = And(deep_and_unsup, sibling)
+    rebuilt_and = validate_ir_types(deep_and_unsup, bq_types={"id": BQType.INT64})
+    assert rebuilt_and is not deep_and_unsup
+    curr: Expr = rebuilt_and
+    for _ in range(2_500):
+        assert isinstance(curr, And)
+        assert curr.right is sibling
+        curr = curr.left
+    assert isinstance(curr, Unsupported) and curr.operands == ()
+
+    # 2,500-deep Ternary chain (unchanged -> identity fast path)
     deep_ternary: Expr = BoolLiteral(False)
     for _ in range(2_500):
         deep_ternary = Ternary(
             Eq(Column("id"), IntLiteral(1)), BoolLiteral(True), deep_ternary
         )
     assert (
-        validate_ir_types(deep_ternary, bq_types={"id": BQType.INT64}) == deep_ternary
+        validate_ir_types(deep_ternary, bq_types={"id": BQType.INT64}) is deep_ternary
     )
+
+    # 2,500-deep Ternary chain with a pruned leaf (forces full spine rebuild).
+    pred_id = Eq(Column("id"), IntLiteral(1))
+    true_lit = BoolLiteral(True)
+    deep_ternary_unsup: Expr = Unsupported(operands=(Column("secret_col"),))
+    for _ in range(2_500):
+        deep_ternary_unsup = Ternary(pred_id, true_lit, deep_ternary_unsup)
+    rebuilt_ternary = validate_ir_types(
+        deep_ternary_unsup, bq_types={"id": BQType.INT64}
+    )
+    assert rebuilt_ternary is not deep_ternary_unsup
+    curr = rebuilt_ternary
+    for _ in range(2_500):
+        assert isinstance(curr, Ternary)
+        assert curr.predicate is pred_id
+        assert curr.truthy is true_lit
+        curr = curr.falsy
+    assert isinstance(curr, Unsupported) and curr.operands == ()
 
 
 def test_debug_summary_logging_bounded_and_pii_safe(caplog) -> None:

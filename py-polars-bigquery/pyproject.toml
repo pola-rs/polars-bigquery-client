@@ -8,9 +8,10 @@ version = "0.4.0"
 requires-python = ">=3.11"
 classifiers = [
   # NOTE(release): Public release waits for Follow-up #1 (FLOAT64 NaN comparison
-  # lowering) and Follow-up #2 (live BigQuery system tests and
-  # docs/source/api/predicate-pushdown.md). Remove this classifier and note once
-  # both PRs merge.
+  # lowering), Follow-up #2 (live BigQuery system tests and
+  # docs/source/api/predicate-pushdown.md), and Follow-up #3 (DecimalLiteral
+  # emitter for exact fractional NUMERIC pushdown). Remove this classifier and
+  # note once all three PRs merge.
   "Private :: Do Not Upload",
   "Programming Language :: Rust",
   "Programming Language :: Python :: Implementation :: CPython",

@@ -5,6 +5,9 @@ When scanning a table with [`Client.scan_table`][polars_bigquery.Client.scan_tab
 !!! note "Safe fallback and exact filtering"
     `polars_bigquery` always applies the original `.filter()` predicate in Polars after streaming batches from BigQuery. If an expression (or a branch of a conjunctive `&` filter) uses an unsupported operation or literal, `polars_bigquery` safely falls back to evaluating the unsupported portion in memory without data loss.
 
+!!! warning "Pre-release (`main`) schema-aware pushdown caveats"
+    On `main` (ahead of the next release), schema-aware validation degrades certain filters to local Polars evaluation for soundness while release-gating follow-up PRs and full documentation updates are in progress: `FLOAT64` `>` / `>=` (and mirrored `c < f` / `c <= f` or non-literal `FLOAT64` comparisons), `NUMERIC` comparisons against Python `float` literals or `FLOAT64` columns (explicit `decimal.Decimal` literals are also not pushed down yet), `ARRAY` `.is_null()` / `.is_not_null()`, non-numeric `.fill_null(strategy="zero" | "one")`, integer bitwise `&` / `|` / `~`, and non-null filters on `JSON`, `GEOGRAPHY`, `STRUCT`, and `ARRAY` columns. The tables below will be updated before the next release.
+
 ## Supported Polars Expressions
 
 ### Column and Literal Primitives

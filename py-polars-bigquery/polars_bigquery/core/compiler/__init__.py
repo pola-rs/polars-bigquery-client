@@ -88,15 +88,23 @@ class CompiledPredicate:
         return format_conjuncts_sql(self.conjuncts)
 
 
+def _require_bq_types_mapping(bq_types: object) -> None:
+    """Raise `TypeError` unless `bq_types` is a `Mapping`."""
+    if not isinstance(bq_types, Mapping):
+        msg = f"bq_types must be a Mapping[str, BQType], got {type(bq_types).__name__}."
+        raise TypeError(msg)
+
+
 def _json_expr_to_compiled_predicate(
     expr_json: dict[str, Any], *, bq_types: Mapping[str, BQType]
 ) -> CompiledPredicate:
     """Compile a Polars expression JSON dict into structured `AND` conjuncts.
 
     `validate_ir_types` is the sole schema-aware compiler stage (strictly
-    rewrite-free in PR 1B) and produces standalone SQL-sound IR against
-    `bq_types` before schema-free `rewrite_ir` and SQL emission run.
+    rewrite-free in PR 1B) and produces IR that is SQL-sound against `bq_types`
+    given Stage 3/4's `Unsupported` and `NullLiteral` lowering/drop guards.
     """
+    _require_bq_types_mapping(bq_types)
     ir_tree = json_to_ir(expr_json)
     ir_tree = validate_ir_types(ir_tree, bq_types=bq_types)
     ir_tree = rewrite_ir(ir_tree)
@@ -108,6 +116,7 @@ def compile_predicate(
     predicate: pl.Expr, *, bq_types: Mapping[str, BQType]
 ) -> CompiledPredicate:
     """Compile a Polars filter expression into structured SQL conjuncts and exactness."""
+    _require_bq_types_mapping(bq_types)
     predicate_json_file = io.BytesIO()
     try:
         predicate.meta.serialize(predicate_json_file, format="json")

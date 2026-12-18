@@ -6,8 +6,11 @@ Stage contract:
    rewrites IR expressions; invalid, unsupported, or unsafe subtrees are only
    replaced with bare `Unsupported()` (with empty `operands`).
 2. **Sole self-contained schema-aware stage:** Every `Expr` returned by
-   `validate_ir_types` is standalone SQL-sound with respect to `bq_types`
-   without requiring downstream lowering.
+   `validate_ir_types` is SQL-sound with respect to `bq_types` given Stage 3/4's
+   `Unsupported` and `NullLiteral` lowering and drop guards (it does not
+   guarantee raw SQL validity if Stage 4's `NullLiteral` guards are bypassed;
+   for example, `And(BOOL, NULL)` and speculative `BOOL`-tagged `Ternary` nodes
+   are retained for Stage 3/4).
 3. **Extension seam for future schema-dependent lowering:** Bounded
    schema-dependent lowering (such as Follow-up #1's `FLOAT64` `NaN` comparison
    lowering, capped against the `20_000`-node ceiling before `rewrite_ir`)
@@ -23,6 +26,7 @@ import enum
 import functools
 import logging
 import math
+import types
 from collections.abc import Mapping
 from typing import Literal, cast
 
@@ -110,19 +114,25 @@ class _TypedSlot:
 _UNSUPPORTED_SLOT = _TypedSlot(Unsupported(), _SpecialTag.UNSUPPORTED, True, False)
 
 # Symmetric implicit casts used by comparisons, Coalesce, FillNull, and Ternary Case 6.
-_COMMON_SUPERTYPE_CASTS: Mapping[tuple[BQType, BQType], BQType] = {
-    (BQType.INT64, BQType.FLOAT64): BQType.FLOAT64,
-    (BQType.FLOAT64, BQType.INT64): BQType.FLOAT64,
-    (BQType.INT64, BQType.NUMERIC): BQType.NUMERIC,
-    (BQType.NUMERIC, BQType.INT64): BQType.NUMERIC,
-    (BQType.DATE, BQType.DATETIME): BQType.DATETIME,
-    (BQType.DATETIME, BQType.DATE): BQType.DATETIME,
-}
+_COMMON_SUPERTYPE_CASTS: Mapping[tuple[BQType, BQType], BQType] = (
+    types.MappingProxyType(
+        {
+            (BQType.INT64, BQType.FLOAT64): BQType.FLOAT64,
+            (BQType.FLOAT64, BQType.INT64): BQType.FLOAT64,
+            (BQType.INT64, BQType.NUMERIC): BQType.NUMERIC,
+            (BQType.NUMERIC, BQType.INT64): BQType.NUMERIC,
+            (BQType.DATE, BQType.DATETIME): BQType.DATETIME,
+            (BQType.DATETIME, BQType.DATE): BQType.DATETIME,
+        }
+    )
+)
 
 # Asymmetric implicit cast used by IsIn (LHS NUMERIC, INT64 list elements only).
-_IS_IN_IMPLICIT_CASTS: Mapping[tuple[BQType, BQType], BQType] = {
-    (BQType.NUMERIC, BQType.INT64): BQType.NUMERIC,
-}
+_IS_IN_IMPLICIT_CASTS: Mapping[tuple[BQType, BQType], BQType] = types.MappingProxyType(
+    {
+        (BQType.NUMERIC, BQType.INT64): BQType.NUMERIC,
+    }
+)
 
 _LEFT_NAN_SAFE_COMPARISONS = (Eq, NotEq, Lt, LtEq)
 _RIGHT_NAN_SAFE_COMPARISONS = (Eq, NotEq, Gt, GtEq)
@@ -471,12 +481,10 @@ def _validate_is_in(
     left, right = children
     if left.has_unsupported or right.has_unsupported:
         return _UNSUPPORTED_SLOT
-    if (
-        not isinstance(left.tag, BQType)
-        or left.tag in OPAQUE_BQ_TYPES
-        or not isinstance(right.expr, ListLiteral)
-    ):
+    if not isinstance(left.tag, BQType) or left.tag in OPAQUE_BQ_TYPES:
         return _degrade(node, "type_mismatch", left.tag, counts=counts)
+    if not isinstance(right.expr, ListLiteral):
+        return _degrade(node, "type_mismatch", left.tag, right.tag, counts=counts)
     elem_type = list_literal_element_type(right.expr.values)
     if elem_type is None:
         return _degrade(node, "type_mismatch", left.tag, counts=counts)
@@ -553,10 +561,12 @@ def validate_ir_types(root: Expr, *, bq_types: Mapping[str, BQType]) -> Expr:
     rewrites expressions, and instead replaces invalid, unsupported, or unsafe
     subtrees (and any non-`BOOL` root) with bare `Unsupported()`. Because it is
     the sole self-contained schema-aware compiler stage, the returned `Expr` is
-    standalone SQL-sound without requiring downstream lowering; future bounded
-    schema-dependent lowering (such as `FLOAT64` `NaN` comparison lowering,
-    capped before `rewrite_ir`) belongs in this stage so `rewriter/` and `sql/`
-    stay free of `polars_bigquery.core.types` and `polars`.
+    SQL-sound with respect to `bq_types` given Stage 3/4's `Unsupported` and
+    `NullLiteral` lowering and drop guards (not raw SQL emission bypassing Stage
+    4's `NullLiteral` guards); future bounded schema-dependent lowering (such as
+    `FLOAT64` `NaN` comparison lowering, capped before `rewrite_ir`) belongs in
+    this stage so `rewriter/` and `sql/` stay free of
+    `polars_bigquery.core.types` and `polars`.
     """
     if not isinstance(bq_types, Mapping):
         msg = f"bq_types must be a Mapping[str, BQType], got {type(bq_types).__name__}."
