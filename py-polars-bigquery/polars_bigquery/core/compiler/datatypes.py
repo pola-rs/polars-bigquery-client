@@ -1,0 +1,413 @@
+"""Stage 2 iterative schema-aware predicate IR validation pass.
+
+Stage contract:
+
+1. **Strictly rewrite-free (PR 1B):** Never synthesizes new IR operators or
+   rewrites IR expressions; invalid, unsupported, or unsafe subtrees are only
+   replaced with bare `Unsupported()` (with empty `operands`).
+2. **Sole self-contained schema-aware stage:** Every `Expr` returned by
+   `validate_ir_types` is SQL-sound with respect to `bq_types` given Stage 3/4's
+   `Unsupported` and `NullLiteral` lowering and drop guards (it does not
+   guarantee raw SQL validity if Stage 4's `NullLiteral` guards are bypassed;
+   for example, `And(BOOL, NULL)` and speculative `BOOL`-tagged `Ternary` nodes
+   are retained for Stage 3/4).
+3. **Extension seam for future schema-dependent lowering:** Bounded
+   schema-dependent lowering (such as Follow-up #1's `FLOAT64` `NaN` comparison
+   lowering, capped against the `20_000`-node ceiling before `rewrite_ir`)
+   belongs inside this module so downstream `rewriter/` and `sql/` remain free
+   of `polars_bigquery.core.types` and `polars`.
+"""
+
+from __future__ import annotations
+
+import collections
+import dataclasses
+import enum
+import functools
+import logging
+import math
+import types
+from collections.abc import Mapping
+from typing import Literal
+
+from polars_bigquery.core.compiler._literals import scalar_literal_bq_type
+from polars_bigquery.core.compiler._traversal import flatten_expr_bfs, replace_children
+from polars_bigquery.core.compiler.ir.base import (
+    Column,
+    Expr,
+    NullLiteral,
+    Unsupported,
+)
+from polars_bigquery.core.compiler.ir.boolean import (
+    And,
+    BoolLiteral,
+    IsNotNull,
+    IsNull,
+    Not,
+    Or,
+    When,
+)
+from polars_bigquery.core.compiler.ir.list_ import ListLiteral
+from polars_bigquery.core.compiler.ir.numeric import (
+    FloatLiteral,
+    IntLiteral,
+    IsFinite,
+    IsInfinite,
+    IsNan,
+    IsNotNan,
+)
+from polars_bigquery.core.compiler.ir.string import (
+    Contains,
+    EndsWith,
+    Lowercase,
+    StartsWith,
+    StringLiteral,
+    Uppercase,
+)
+from polars_bigquery.core.compiler.ir.temporal import DateLiteral, TimestampLiteral
+from polars_bigquery.core.types import OPAQUE_BQ_TYPES, BQType
+
+logger = logging.getLogger(__name__)
+
+_MISSING = object()
+_MAX_DEBUG_SUMMARY_ENTRIES = 10
+
+_DegradeReason = Literal[
+    "unknown_column",
+    "float64_comparison",
+    "type_mismatch",
+    "non_bool_root",
+]
+_DegradeCounts = collections.Counter[tuple[str, str, tuple[str, ...]]]
+
+
+class _SpecialTag(enum.Enum):
+    NULL = "NULL"
+    UNSUPPORTED = "UNSUPPORTED"
+
+
+_TypeTag = BQType | _SpecialTag
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class _TypedSlot:
+    expr: Expr
+    tag: _TypeTag
+    has_unsupported: bool
+    can_be_nan: bool = False
+
+
+_UNSUPPORTED_SLOT = _TypedSlot(Unsupported(), _SpecialTag.UNSUPPORTED, True, False)
+
+# Symmetric implicit casts used by comparisons, Coalesce, FillNull, and Ternary Case 6.
+_COMMON_SUPERTYPE_CASTS: Mapping[tuple[BQType, BQType], BQType] = (
+    types.MappingProxyType(
+        {
+            (BQType.INT64, BQType.FLOAT64): BQType.FLOAT64,
+            (BQType.FLOAT64, BQType.INT64): BQType.FLOAT64,
+            (BQType.INT64, BQType.NUMERIC): BQType.NUMERIC,
+            (BQType.NUMERIC, BQType.INT64): BQType.NUMERIC,
+            (BQType.DATE, BQType.DATETIME): BQType.DATETIME,
+            (BQType.DATETIME, BQType.DATE): BQType.DATETIME,
+        }
+    )
+)
+
+# Asymmetric implicit cast used by IsIn (LHS NUMERIC, INT64 list elements only).
+_IS_IN_IMPLICIT_CASTS: Mapping[tuple[BQType, BQType], BQType] = types.MappingProxyType(
+    {
+        (BQType.NUMERIC, BQType.INT64): BQType.NUMERIC,
+    }
+)
+
+
+def _degrade(
+    node: Expr,
+    reason: _DegradeReason,
+    *tags: _TypeTag,
+    counts: _DegradeCounts | None,
+) -> _TypedSlot:
+    """Record a root-cause degradation (when `DEBUG` is enabled) and return `_UNSUPPORTED_SLOT`."""
+    if counts is not None:
+        counts[(type(node).__name__, reason, tuple(tag.name for tag in tags))] += 1
+    return _UNSUPPORTED_SLOT
+
+
+def _resolve_implicit_cast(
+    left: BQType,
+    right: BQType,
+    *,
+    implicit_casts: Mapping[tuple[BQType, BQType], BQType],
+) -> BQType | None:
+    """Resolve the target `BQType` for two concrete operands under an explicit cast table."""
+    if left in OPAQUE_BQ_TYPES or right in OPAQUE_BQ_TYPES:
+        return None
+    if left is right:
+        return left
+    return implicit_casts.get((left, right))
+
+
+@functools.singledispatch
+def _validate_node(
+    node: Expr,
+    children: tuple[_TypedSlot, ...],
+    bq_types: Mapping[str, BQType],
+    counts: _DegradeCounts | None,
+) -> _TypedSlot:
+    """Validate a single IR node bottom-up; unrecognized subclasses fail closed."""
+    return _degrade(node, "type_mismatch", counts=counts)
+
+
+_validate_node.register(When, _validate_node.dispatch(object))
+
+
+@_validate_node.register(Unsupported)
+def _validate_unsupported(
+    node: Unsupported,
+    children: tuple[_TypedSlot, ...],
+    bq_types: Mapping[str, BQType],
+    counts: _DegradeCounts | None,
+) -> _TypedSlot:
+    return _UNSUPPORTED_SLOT
+
+
+@_validate_node.register(Column)
+def _validate_column(
+    node: Column,
+    children: tuple[_TypedSlot, ...],
+    bq_types: Mapping[str, BQType],
+    counts: _DegradeCounts | None,
+) -> _TypedSlot:
+    bq_type = bq_types.get(node.name, _MISSING)
+    if bq_type is _MISSING:
+        return _degrade(node, "unknown_column", counts=counts)
+    if not isinstance(bq_type, BQType):
+        msg = (
+            f"bq_types values must be BQType, got {type(bq_type).__name__} "
+            f"for column {node.name!r}."
+        )
+        raise TypeError(msg)
+    return _TypedSlot(node, bq_type, False, bq_type is BQType.FLOAT64)
+
+
+@_validate_node.register(NullLiteral)
+def _validate_null_literal(
+    node: NullLiteral,
+    children: tuple[_TypedSlot, ...],
+    bq_types: Mapping[str, BQType],
+    counts: _DegradeCounts | None,
+) -> _TypedSlot:
+    return _TypedSlot(node, _SpecialTag.NULL, False, False)
+
+
+@_validate_node.register(BoolLiteral)
+@_validate_node.register(IntLiteral)
+@_validate_node.register(StringLiteral)
+@_validate_node.register(DateLiteral)
+@_validate_node.register(TimestampLiteral)
+def _validate_scalar_literal(
+    node: Expr,
+    children: tuple[_TypedSlot, ...],
+    bq_types: Mapping[str, BQType],
+    counts: _DegradeCounts | None,
+) -> _TypedSlot:
+    bq_type = scalar_literal_bq_type(node)
+    if bq_type is None:
+        return _degrade(node, "type_mismatch", counts=counts)
+    return _TypedSlot(node, bq_type, False, False)
+
+
+@_validate_node.register(FloatLiteral)
+def _validate_float_literal(
+    node: FloatLiteral,
+    children: tuple[_TypedSlot, ...],
+    bq_types: Mapping[str, BQType],
+    counts: _DegradeCounts | None,
+) -> _TypedSlot:
+    # Temporary PR 1B leaf degradation for NaN literals; removed in Follow-up #1.
+    if math.isnan(node.value):
+        return _degrade(node, "type_mismatch", BQType.FLOAT64, counts=counts)
+    return _TypedSlot(node, BQType.FLOAT64, False, False)
+
+
+@_validate_node.register(ListLiteral)
+def _validate_list_literal(
+    node: ListLiteral,
+    children: tuple[_TypedSlot, ...],
+    bq_types: Mapping[str, BQType],
+    counts: _DegradeCounts | None,
+) -> _TypedSlot:
+    return _TypedSlot(node, BQType.ARRAY, False, False)
+
+
+@_validate_node.register(And)
+@_validate_node.register(Or)
+def _validate_and_or(
+    node: Expr,
+    children: tuple[_TypedSlot, ...],
+    bq_types: Mapping[str, BQType],
+    counts: _DegradeCounts | None,
+) -> _TypedSlot:
+    left, right = children
+    for child in (left, right):
+        if isinstance(child.tag, BQType) and child.tag is not BQType.BOOL:
+            return _degrade(node, "type_mismatch", child.tag, counts=counts)
+    if left.tag is not BQType.BOOL and right.tag is not BQType.BOOL:
+        if left.tag is _SpecialTag.UNSUPPORTED or right.tag is _SpecialTag.UNSUPPORTED:
+            return _UNSUPPORTED_SLOT
+        return _degrade(
+            node,
+            "type_mismatch",
+            _SpecialTag.NULL,
+            _SpecialTag.NULL,
+            counts=counts,
+        )
+    rebuilt = replace_children(node, (left.expr, right.expr))
+    return _TypedSlot(
+        rebuilt, BQType.BOOL, left.has_unsupported or right.has_unsupported, False
+    )
+
+
+@_validate_node.register(Not)
+def _validate_not(
+    node: Not,
+    children: tuple[_TypedSlot, ...],
+    bq_types: Mapping[str, BQType],
+    counts: _DegradeCounts | None,
+) -> _TypedSlot:
+    child = children[0]
+    if child.tag is _SpecialTag.UNSUPPORTED:
+        return _UNSUPPORTED_SLOT
+    if child.tag is not BQType.BOOL:
+        return _degrade(node, "type_mismatch", child.tag, counts=counts)
+    rebuilt = replace_children(node, (child.expr,))
+    return _TypedSlot(rebuilt, BQType.BOOL, child.has_unsupported, False)
+
+
+@_validate_node.register(IsNull)
+@_validate_node.register(IsNotNull)
+def _validate_null_check(
+    node: Expr,
+    children: tuple[_TypedSlot, ...],
+    bq_types: Mapping[str, BQType],
+    counts: _DegradeCounts | None,
+) -> _TypedSlot:
+    child = children[0]
+    if child.has_unsupported:
+        return _UNSUPPORTED_SLOT
+    if child.tag is _SpecialTag.NULL or child.tag is BQType.ARRAY:
+        return _degrade(node, "type_mismatch", child.tag, counts=counts)
+    rebuilt = replace_children(node, (child.expr,))
+    return _TypedSlot(rebuilt, BQType.BOOL, False, False)
+
+
+@_validate_node.register(IsNan)
+@_validate_node.register(IsNotNan)
+@_validate_node.register(IsInfinite)
+@_validate_node.register(IsFinite)
+def _validate_float_predicate(
+    node: Expr,
+    children: tuple[_TypedSlot, ...],
+    bq_types: Mapping[str, BQType],
+    counts: _DegradeCounts | None,
+) -> _TypedSlot:
+    child = children[0]
+    if child.has_unsupported:
+        return _UNSUPPORTED_SLOT
+    if child.tag not in (BQType.FLOAT64, BQType.INT64):
+        return _degrade(node, "type_mismatch", child.tag, counts=counts)
+    rebuilt = replace_children(node, (child.expr,))
+    return _TypedSlot(rebuilt, BQType.BOOL, False, False)
+
+
+@_validate_node.register(Uppercase)
+@_validate_node.register(Lowercase)
+def _validate_string_unary(
+    node: Expr,
+    children: tuple[_TypedSlot, ...],
+    bq_types: Mapping[str, BQType],
+    counts: _DegradeCounts | None,
+) -> _TypedSlot:
+    child = children[0]
+    if child.has_unsupported:
+        return _UNSUPPORTED_SLOT
+    if child.tag is not BQType.STRING:
+        return _degrade(node, "type_mismatch", child.tag, counts=counts)
+    rebuilt = replace_children(node, (child.expr,))
+    return _TypedSlot(rebuilt, BQType.STRING, False, False)
+
+
+@_validate_node.register(StartsWith)
+@_validate_node.register(EndsWith)
+@_validate_node.register(Contains)
+def _validate_string_binary(
+    node: Expr,
+    children: tuple[_TypedSlot, ...],
+    bq_types: Mapping[str, BQType],
+    counts: _DegradeCounts | None,
+) -> _TypedSlot:
+    left, right = children
+    if left.has_unsupported or right.has_unsupported:
+        return _UNSUPPORTED_SLOT
+    for child in (left, right):
+        if child.tag is not BQType.STRING:
+            return _degrade(node, "type_mismatch", child.tag, counts=counts)
+    rebuilt = replace_children(node, (left.expr, right.expr))
+    return _TypedSlot(rebuilt, BQType.BOOL, False, False)
+
+
+def validate_ir_types(root: Expr, *, bq_types: Mapping[str, BQType]) -> Expr:
+    """Validate an IR tree bottom-up against `bq_types` without Python recursion.
+
+    This pass is strictly rewrite-free: it never synthesizes new IR operators or
+    rewrites expressions, and instead replaces invalid, unsupported, or unsafe
+    subtrees (and any non-`BOOL` root) with bare `Unsupported()`. Because it is
+    the sole self-contained schema-aware compiler stage, the returned `Expr` is
+    SQL-sound with respect to `bq_types` given Stage 3/4's `Unsupported` and
+    `NullLiteral` lowering and drop guards (not raw SQL emission bypassing Stage
+    4's `NullLiteral` guards); future bounded schema-dependent lowering (such as
+    `FLOAT64` `NaN` comparison lowering, capped before `rewrite_ir`) belongs in
+    this stage so `rewriter/` and `sql/` stay free of
+    `polars_bigquery.core.types` and `polars`.
+    """
+    if not isinstance(bq_types, Mapping):
+        msg = f"bq_types must be a Mapping[str, BQType], got {type(bq_types).__name__}."
+        raise TypeError(msg)
+
+    counts: _DegradeCounts | None = (
+        collections.Counter() if logger.isEnabledFor(logging.DEBUG) else None
+    )
+    nodes, children_map = flatten_expr_bfs(root, descend_unsupported=False)
+    slots: list[_TypedSlot] = [_UNSUPPORTED_SLOT] * len(nodes)
+    for idx in range(len(nodes) - 1, -1, -1):
+        child_slots = tuple(slots[c_idx] for c_idx in children_map[idx])
+        slots[idx] = _validate_node(nodes[idx], child_slots, bq_types, counts)
+
+    root_slot = slots[0]
+    if root_slot.tag not in (BQType.BOOL, _SpecialTag.UNSUPPORTED):
+        result = _degrade(root, "non_bool_root", root_slot.tag, counts=counts).expr
+    else:
+        result = root_slot.expr
+
+    if counts:
+        ordered = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        entries = [
+            (
+                f"{node_cls}:{reason}[{','.join(tags)}] x {count}"
+                if tags
+                else f"{node_cls}:{reason} x {count}"
+            )
+            for (node_cls, reason, tags), count in ordered[:_MAX_DEBUG_SUMMARY_ENTRIES]
+        ]
+        if len(ordered) > _MAX_DEBUG_SUMMARY_ENTRIES:
+            entries.append(f"+{len(ordered) - _MAX_DEBUG_SUMMARY_ENTRIES} more")
+        logger.debug(
+            "Predicate type validation degraded %d node(s): %s",
+            sum(counts.values()),
+            ", ".join(entries),
+        )
+
+    return result
+
+
+__all__ = ["validate_ir_types"]
