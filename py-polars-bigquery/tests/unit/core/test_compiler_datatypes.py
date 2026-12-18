@@ -3,7 +3,10 @@ from __future__ import annotations
 import ast
 import math
 import pathlib
+from unittest.mock import patch
 
+import polars as pl
+import pytest
 from polars_bigquery.core import compiler
 from polars_bigquery.core.compiler._literals import (
     list_literal_element_type,
@@ -27,6 +30,34 @@ from polars_bigquery.core.compiler.ir import (
 )
 from polars_bigquery.core.compiler.parser.list_ import construct_list_literal
 from polars_bigquery.core.types import BQType
+
+
+@pytest.mark.parametrize("bad_bq_types", [None, [], [("a", BQType.INT64)], 123, "a"])
+def test_non_mapping_bq_types_raises_type_error(bad_bq_types) -> None:
+    with pytest.raises(TypeError, match="Mapping"):
+        compiler.compile_predicate(pl.col("a") == 1, bq_types=bad_bq_types)
+    # Must raise before predicate serialization/parsing so errors cannot mask TypeError.
+    with (
+        patch.object(
+            pl.expr.expr.ExprMetaNameSpace,
+            "serialize",
+            side_effect=pl.exceptions.ComputeError("cannot serialize UDF"),
+        ) as mock_serialize,
+        pytest.raises(TypeError, match="Mapping"),
+    ):
+        compiler.compile_predicate(pl.col("a") == 1, bq_types=bad_bq_types)
+    mock_serialize.assert_not_called()
+    with (
+        patch.object(
+            compiler,
+            "json_to_ir",
+            side_effect=AssertionError("json_to_ir should not run"),
+        ),
+        pytest.raises(TypeError, match="Mapping"),
+    ):
+        compiler._json_expr_to_compiled_predicate(
+            {"Column": "a"}, bq_types=bad_bq_types
+        )
 
 
 def _collect_imported_modules(
