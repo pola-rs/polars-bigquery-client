@@ -1,5 +1,6 @@
 # Releasing polars-bigquery
 
+- Check `py-arrow-bigquery/pyproject.toml` and `py-polars-bigquery/pyproject.toml` for `"Private :: ..."` classifiers or `# NOTE(release):` comments before bumping any versions so a blocked `polars-bigquery` PyPI upload cannot leave `arrow-bigquery` released ahead of it.
 - Update the version in `py-arrow-bigquery/pyproject.toml`.
 - Update the version in `py-arrow-bigquery/arrow_bigquery/core/version.py`.
 - Update the version in `py-polars-bigquery/pyproject.toml`, **and** update its `"arrow-bigquery >= <version>"` minimum dependency pin to match the released `arrow-bigquery` version so users always get matching Rust schema decoding / FFI safety behavior.
