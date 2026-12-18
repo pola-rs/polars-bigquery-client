@@ -529,8 +529,29 @@ class Client:
             `polars_bigquery.dtypes.GEOGRAPHY` by default, your registered
             `polars.BaseExtension` subclass, or `pl.String()` when loaded as
             storage (`as_storage=True` or
-            `POLARS_UNKNOWN_EXTENSION_TYPE_BEHAVIOR=load_as_storage`). For
-            `ARRAY<JSON>` and `ARRAY<GEOGRAPHY>` under default extension mode,
+            `POLARS_UNKNOWN_EXTENSION_TYPE_BEHAVIOR=load_as_storage`). Explicit
+            `schema=` skips server metadata discovery and is trusted unchecked
+            (`validate_schema=False`), governing filter pushdown safety:
+            inaccurate scalar dtypes or table DDL drift (such as
+            `INT64 -> FLOAT64`) can cause `400` errors or silent `NaN` row
+            drops, and declaring scalar `JSON` or `GEOGRAPHY` columns as
+            `pl.String` treats them as `STRING` during filter pushdown (causing
+            BigQuery `400 INVALID_ARGUMENT` errors on string or comparison
+            filters). When filtering on scalar `JSON` or `GEOGRAPHY` under
+            load-as-storage mode, choose one of:
+
+            - Omit `schema=` to use server metadata discovery.
+            - Opt out of load-as-storage mode and use default or registered
+              Arrow extension dtypes.
+            - Disable predicate pushdown during collection (forcing local Polars
+              filtering) via
+              `lf.collect(optimizations=pl.QueryOptFlags(predicate_pushdown=False))`.
+              Note that this disables all predicate pushdown on the scan,
+              including `_PARTITIONDATE`/`_PARTITIONTIME` partition pruning and
+              clustered-column pruning; on partitioned or clustered tables, omit
+              `schema=` instead.
+
+            For `ARRAY<JSON>` and `ARRAY<GEOGRAPHY>` under default extension mode,
             BigQuery wraps the outer `List` field rather than the element (for
             example, `pl.Extension("google:sqlType:json", pl.List(pl.String()))`
             instead of `pl.List(polars_bigquery.dtypes.JSON)`).
@@ -798,8 +819,32 @@ class Client:
             `polars_bigquery.dtypes.JSON` / `polars_bigquery.dtypes.GEOGRAPHY`
             by default, your registered `polars.BaseExtension` subclass, or
             `pl.String()` when loaded as storage (`as_storage=True` or
-            `POLARS_UNKNOWN_EXTENSION_TYPE_BEHAVIOR=load_as_storage`). For
-            `ARRAY<JSON>` and `ARRAY<GEOGRAPHY>` under default extension mode,
+            `POLARS_UNKNOWN_EXTENSION_TYPE_BEHAVIOR=load_as_storage`). Explicit
+            `schema=` skips server metadata discovery and is trusted unchecked
+            (`validate_schema=False`), governing filter pushdown safety:
+            inaccurate scalar dtypes or table DDL drift (such as
+            `INT64 -> FLOAT64`) can cause `400` errors or silent `NaN` row
+            drops, and declaring scalar `JSON` or `GEOGRAPHY` columns as
+            `pl.String` treats them as `STRING` during filter pushdown (causing
+            BigQuery `400 INVALID_ARGUMENT` errors on string or comparison
+            filters). When filtering on scalar `JSON` or `GEOGRAPHY` under
+            load-as-storage mode, choose one of:
+
+            - Omit `schema=` to use server metadata discovery.
+            - Opt out of load-as-storage mode and use default or registered
+              Arrow extension dtypes.
+            - Disable predicate pushdown during collection (forcing local Polars
+              filtering) via
+              `lf.collect(optimizations=pl.QueryOptFlags(predicate_pushdown=False))`.
+              Note that this disables all predicate pushdown on the scan,
+              including `_PARTITIONDATE`/`_PARTITIONTIME` partition pruning and
+              clustered-column pruning; on partitioned or clustered tables, omit
+              `schema=` instead.
+            - Convert in SQL using `TO_JSON_STRING(col)` for `JSON` or
+              `ST_ASTEXT(col)` / `ST_ASGEOJSON(col)` for `GEOGRAPHY`.
+            - Keep `maintain_order=True`, which disables SQL filter pushdown.
+
+            For `ARRAY<JSON>` and `ARRAY<GEOGRAPHY>` under default extension mode,
             BigQuery wraps the outer `List` field rather than the element (for
             example, `pl.Extension("google:sqlType:json", pl.List(pl.String()))`
             instead of `pl.List(polars_bigquery.dtypes.JSON)`).
