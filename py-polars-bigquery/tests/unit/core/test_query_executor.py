@@ -1082,3 +1082,114 @@ def test_query_executor_closes_exporter_on_post_export_error() -> None:
         tb = tb.tb_next
     assert execute_locals is not None
     assert execute_locals.get("lazyframe") is None
+
+
+def test_compile_query_plan_schema_aware_bq_types_and_logging(caplog) -> None:
+    # Empty bq_types fails closed on column filters (blocking downstream Slice),
+    # while keeping literal True exact so LIMIT 5 still pushes down.
+    empty_scan = _scan("SELECT a FROM t", columns=("a",), bq_types={})
+    c_fail_closed = compile_query_plan(
+        Slice(
+            input=Filter(input=empty_scan, predicate=pl.col("a") == 1),
+            offset=0,
+            length=5,
+        )
+    )
+    assert c_fail_closed.where_clauses == ()
+    assert c_fail_closed.pushed_slices == ()
+    assert c_fail_closed.rewritten is False
+
+    c_true = compile_query_plan(
+        Slice(
+            input=Filter(input=empty_scan, predicate=pl.lit(True)),
+            offset=0,
+            length=5,
+        )
+    )
+    assert c_true.where_clauses == ()
+    assert c_true.pushed_slices == ((0, 5),)
+    assert c_true.sql == "SELECT a FROM t\n|> LIMIT 5"
+
+    # Server JSON/GEOGRAPHY degrade string predicates while allowing IS NULL/IS NOT NULL;
+    # ARRAY IS NOT NULL degrades.
+    opaque_scan = _scan(
+        "SELECT payload, geo, tags FROM t",
+        columns=("payload", "geo", "tags"),
+        bq_types={
+            "payload": BQType.JSON,
+            "geo": BQType.GEOGRAPHY,
+            "tags": BQType.ARRAY,
+        },
+    )
+    for col in ("payload", "geo"):
+        assert (
+            compile_query_plan(
+                Filter(input=opaque_scan, predicate=pl.col(col) == "secret")
+            ).where_clauses
+            == ()
+        )
+        assert (
+            compile_query_plan(
+                Filter(
+                    input=opaque_scan,
+                    predicate=pl.col(col).str.contains("secret", literal=True),
+                )
+            ).where_clauses
+            == ()
+        )
+        assert compile_query_plan(
+            Filter(input=opaque_scan, predicate=pl.col(col).is_null())
+        ).where_clauses == (f"(`{col}` IS NULL)",)
+        assert compile_query_plan(
+            Filter(input=opaque_scan, predicate=pl.col(col).is_not_null())
+        ).where_clauses == (f"(`{col}` IS NOT NULL)",)
+
+    assert (
+        compile_query_plan(
+            Filter(input=opaque_scan, predicate=pl.col("tags").is_not_null())
+        ).where_clauses
+        == ()
+    )
+
+    # QueryExecutor emits one unchanged DEBUG summary line and datatypes emits one
+    # PII-safe DEBUG summary line when a filter degrades.
+    mock_arrow_client = MagicMock()
+    mock_arrow_client.read_query.return_value = MagicMock(name="exporter")
+    executor = QueryExecutor(mock_arrow_client)
+    caplog.clear()
+    with (
+        caplog.at_level(logging.DEBUG, logger="polars_bigquery.core.executors.query"),
+        caplog.at_level(
+            logging.DEBUG, logger="polars_bigquery.core.compiler.datatypes"
+        ),
+        patch(
+            "polars.scan_arrow_c_stream",
+            return_value=pl.LazyFrame(
+                {"payload": ['{"k": 1}'], "geo": ["POINT(0 0)"], "tags": [[1]]}
+            ),
+        ),
+    ):
+        list(
+            executor.execute(
+                Filter(input=opaque_scan, predicate=pl.col("payload") == "secret_val")
+            )
+        )
+    query_msgs = [
+        r.message
+        for r in caplog.records
+        if r.name == "polars_bigquery.core.executors.query"
+        and r.levelno == logging.DEBUG
+    ]
+    dt_msgs = [
+        r.message
+        for r in caplog.records
+        if r.name == "polars_bigquery.core.compiler.datatypes"
+        and r.levelno == logging.DEBUG
+    ]
+    assert len(query_msgs) == 1
+    assert "where_clauses=0" in query_msgs[0]
+    assert "degraded_reason=None" in query_msgs[0]
+    assert len(dt_msgs) == 1
+    assert "payload" not in dt_msgs[0]
+    assert "secret_val" not in dt_msgs[0]
+    assert "Eq:type_mismatch[JSON,STRING] x 1" in dt_msgs[0]

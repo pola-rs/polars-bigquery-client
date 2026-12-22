@@ -9,7 +9,8 @@ from typing import Any
 
 import polars as pl
 
-from polars_bigquery.core.compiler import ir, parser, rewriter, sql
+from polars_bigquery.core.compiler import datatypes, ir, parser, rewriter, sql
+from polars_bigquery.core.compiler.datatypes import validate_ir_types
 from polars_bigquery.core.compiler.parser import json_to_ir
 from polars_bigquery.core.compiler.rewriter import rewrite_ir
 from polars_bigquery.core.compiler.sql import ir_to_sql
@@ -20,6 +21,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "CompiledPredicate",
     "compile_predicate",
+    "datatypes",
     "format_conjuncts_sql",
     "formatted_conjuncts_byte_length",
     "formatted_conjuncts_byte_length_from_stats",
@@ -30,6 +32,7 @@ __all__ = [
     "rewrite_ir",
     "rewriter",
     "sql",
+    "validate_ir_types",
 ]
 
 
@@ -95,9 +98,15 @@ def _require_bq_types_mapping(bq_types: object) -> None:
 def _json_expr_to_compiled_predicate(
     expr_json: dict[str, Any], *, bq_types: Mapping[str, BQType]
 ) -> CompiledPredicate:
-    """Compile a Polars expression JSON dict into structured `AND` conjuncts."""
+    """Compile a Polars expression JSON dict into structured `AND` conjuncts.
+
+    `validate_ir_types` is the sole schema-aware compiler stage (strictly
+    rewrite-free in PR 1B) and produces IR that is SQL-sound against `bq_types`
+    given Stage 3/4's `Unsupported` and `NullLiteral` lowering/drop guards.
+    """
     _require_bq_types_mapping(bq_types)
     ir_tree = json_to_ir(expr_json)
+    ir_tree = validate_ir_types(ir_tree, bq_types=bq_types)
     ir_tree = rewrite_ir(ir_tree)
     conjuncts, is_exact = sql.compile_ir_conjuncts_to_sql(ir_tree)
     return CompiledPredicate(conjuncts=conjuncts, is_exact=is_exact)
