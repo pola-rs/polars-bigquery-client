@@ -1,9 +1,9 @@
 """Shared scalar-literal BigQuery type helpers for parser and validation stages.
 
-Imported only by `core/compiler/parser/list_.py` and `core/compiler/datatypes.py`
-so Stage 1 and Stage 2 share one source of truth for homogeneous scalar
-`ListLiteral` validation without coupling `ir/`, `_traversal.py`, `rewriter/`,
-or `sql/` to `core/types.py`.
+Intended to be imported only by `core/compiler/parser/list_.py` and the Stage 2
+validation pass so Stage 1 and Stage 2 share one source of truth for homogeneous
+scalar `ListLiteral` validation without coupling `ir/`, `_traversal.py`,
+`rewriter/`, or `sql/` to `core/types.py`.
 """
 
 from __future__ import annotations

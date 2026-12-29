@@ -4,13 +4,19 @@ import ast
 import math
 import pathlib
 
+import pytest
+
 from polars_bigquery.core import compiler
 from polars_bigquery.core.compiler._literals import (
     list_literal_element_type,
     scalar_literal_bq_type,
 )
-from polars_bigquery.core.compiler._traversal import flatten_expr_bfs
+from polars_bigquery.core.compiler._traversal import (
+    flatten_expr_bfs,
+    replace_children,
+)
 from polars_bigquery.core.compiler.ir import (
+    And,
     BoolLiteral,
     Column,
     DateLiteral,
@@ -19,6 +25,7 @@ from polars_bigquery.core.compiler.ir import (
     IntLiteral,
     ListLiteral,
     Literal,
+    Not,
     NullLiteral,
     StringLiteral,
     TimestampLiteral,
@@ -68,7 +75,12 @@ def test_compiler_import_boundaries() -> None:
         *(compiler_root / "sql").rglob("*.py"),
     ]
     assert len(schema_free_files) > 4
-    forbidden_prefixes = ("polars", "polars_bigquery.core.types")
+    forbidden_prefixes = (
+        "polars",
+        "polars_bigquery.core.types",
+        "polars_bigquery.core.schema",
+        "polars_bigquery.core.compiler.parser",
+    )
     for path in schema_free_files:
         imported = _collect_imported_modules(path, package_root)
         violations = sorted(
@@ -151,11 +163,30 @@ def test_shared_literal_helpers_and_stage1_parity() -> None:
 
 
 def test_flatten_expr_bfs_descend_unsupported_false() -> None:
-    root = Unsupported(operands=(Column("a"), Column("b")))
-    all_nodes, all_children = flatten_expr_bfs(root)
+    unsupported = Unsupported(operands=(Column("a"), Column("b")))
+    all_nodes, all_children = flatten_expr_bfs(unsupported)
     assert len(all_nodes) == 3
     assert all_children[0] == (1, 2)
 
-    pruned_nodes, pruned_children = flatten_expr_bfs(root, descend_unsupported=False)
-    assert pruned_nodes == [root]
+    pruned_nodes, pruned_children = flatten_expr_bfs(
+        unsupported, descend_unsupported=False
+    )
+    assert pruned_nodes == [unsupported]
     assert pruned_children == [()]
+
+    sibling_child = Column("c")
+    sibling = Not(expr=sibling_child)
+    branching_root = And(left=unsupported, right=sibling)
+    branching_nodes, branching_children = flatten_expr_bfs(
+        branching_root, descend_unsupported=False
+    )
+    assert branching_nodes == [branching_root, unsupported, sibling, sibling_child]
+    assert branching_children == [(1, 2), (), (3,), ()]
+
+
+def test_replace_children_leaf_error_omits_node_contents() -> None:
+    with pytest.raises(
+        TypeError,
+        match=r"^Cannot replace children on leaf or unhandled IR node: Column$",
+    ):
+        replace_children(Column("secret_col"), (Column("other"),))

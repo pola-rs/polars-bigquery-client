@@ -61,7 +61,7 @@ def replace_children(node: Expr, children: tuple[Expr, ...]) -> Expr:
     """Return a copy of `node` with its children replaced by `children`."""
     if not children:
         return node
-    msg = f"Cannot replace children on leaf or unhandled IR node: {node!r}"
+    msg = f"Cannot replace children on leaf or unhandled IR node: {type(node).__name__}"
     raise TypeError(msg)
 
 
