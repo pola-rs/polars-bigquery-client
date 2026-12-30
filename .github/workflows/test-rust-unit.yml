@@ -57,5 +57,4 @@ jobs:
         run: mask rust-arrow-bigquery build
 
       - name: Run tests
-        if: github.ref_name != 'main'
         run: mask rust-arrow-bigquery test unit
