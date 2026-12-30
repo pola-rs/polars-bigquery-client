@@ -26,6 +26,11 @@ frame. By storing the GC-sensitive objects (exporter, capsule) only as attribute
 on a state object or as locals in short-lived nested frames, we ensure they are
 deterministically deallocated the moment we clear them, without being kept alive
 on the active outer frame's stack during polling.
+
+The native helpers called here exist only in builds with the `testing` Cargo
+feature. In this repository, `uv run` and `uv sync` turn it on (see
+`[tool.uv.config-settings-package]` in the root `pyproject.toml`). Release wheels
+leave it out, so nothing in this module works there.
 """
 
 import gc

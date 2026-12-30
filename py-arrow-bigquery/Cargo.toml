@@ -23,7 +23,8 @@ tracing = "0.1"
 [features]
 extension-module = ["pyo3/extension-module"]
 testing = ["arrow-bigquery-lib/testing"]
-default = ["testing"]
+default = []
 
 [dev-dependencies]
+arrow-bigquery-lib = { package = "arrow-bigquery", path = "../crates/arrow-bigquery", features = ["testing"] }
 google-cloud-gax = "1.15.0"

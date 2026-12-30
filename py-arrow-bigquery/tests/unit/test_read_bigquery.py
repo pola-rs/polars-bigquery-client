@@ -2,10 +2,12 @@ import _thread
 import datetime
 import threading
 import time
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import nanoarrow
 import pytest
+import tomllib
 from arrow_bigquery import (
     BigQueryTableId,
     Client,
@@ -354,6 +356,21 @@ def test_client_read_query_dry_run_and_read_with_mock_server():
     # Consuming a second time raises ValueError
     with pytest.raises(ValueError, match="Stream already consumed"):
         nanoarrow.c_array_stream(exporter)
+
+
+def test_release_build_leaves_out_testing_feature():
+    """Guard against shipping the native test helpers in release wheels."""
+    package_dir = Path(__file__).resolve().parents[2]
+    cargo = tomllib.loads((package_dir / "Cargo.toml").read_text(encoding="utf-8"))
+    pyproject = tomllib.loads(
+        (package_dir / "pyproject.toml").read_text(encoding="utf-8")
+    )
+
+    release_features = (
+        cargo["features"]["default"] + pyproject["tool"]["maturin"]["features"]
+    )
+
+    assert "testing" not in release_features
 
 
 def test_receiver_iterator_interrupt():

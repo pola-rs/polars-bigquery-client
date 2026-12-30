@@ -84,6 +84,7 @@ class Client:
         maximum_bytes_billed: int | None = None,
     ) -> ArrowStreamExporter: ...
 
+# The names below exist only in builds with the `testing` Cargo feature.
 class DropFlag:
     def is_set(self) -> bool: ...
 
