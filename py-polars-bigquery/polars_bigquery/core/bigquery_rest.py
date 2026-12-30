@@ -54,7 +54,12 @@ def create_resilient_session() -> requests.Session:
 
 
 def _raise_for_bigquery_error(response: requests.Response) -> None:
-    """Raise BigQueryError with structured message on HTTP error."""
+    """Raise BigQueryError with structured message on HTTP error or redirect."""
+    if 300 <= response.status_code < 400:
+        msg = (
+            f"Unexpected HTTP redirect ({response.status_code}) from BigQuery REST API"
+        )
+        raise polars_bigquery.exceptions.BigQueryError(msg)
     try:
         response.raise_for_status()
     except requests.exceptions.HTTPError as exc:
@@ -98,6 +103,16 @@ def _get_headers(
 ) -> dict:
     token_data, _ = credentials_provider()
     token = token_data["bearer_token"]
+    # Require printable non-whitespace ASCII (0x21-0x7E):
+    # <= 0x20 rejects control chars (incl. \r, \n, \t) and space;
+    # >= 0x7F rejects DEL and non-ASCII characters.
+    if (
+        not isinstance(token, str)
+        or not token
+        or any(ord(ch) <= 0x20 or ord(ch) >= 0x7F for ch in token)
+    ):
+        msg = "invalid bearer token header value"
+        raise ValueError(msg)
     return {
         "Authorization": f"Bearer {token}",
         "User-Agent": user_agent,
@@ -132,7 +147,12 @@ def get_table_metadata(
             )
             raise polars_bigquery.exceptions.BigQueryError(msg) from exc
         try:
-            return http.get(table_metadata_url, headers=headers, timeout=timeout)
+            return http.get(
+                table_metadata_url,
+                headers=headers,
+                timeout=timeout,
+                allow_redirects=False,
+            )
         except requests.exceptions.RequestException as exc:
             msg = (
                 f"Failed to fetch table metadata for '{table_ref}' from BigQuery "

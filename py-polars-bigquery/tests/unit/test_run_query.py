@@ -62,6 +62,7 @@ def test_create_resilient_session_configures_retries_and_pooling():
 
 def test_raise_for_bigquery_error_extracts_structured_json_message():
     resp = MagicMock()
+    resp.status_code = 400
     resp.raise_for_status.side_effect = requests.exceptions.HTTPError("400 Bad Request")
     resp.json.return_value = {
         "error": {"message": "Table not found: my_dataset.my_table"}
@@ -73,6 +74,7 @@ def test_raise_for_bigquery_error_extracts_structured_json_message():
 
 def test_raise_for_bigquery_error_falls_back_when_json_invalid():
     resp = MagicMock()
+    resp.status_code = 502
     resp.raise_for_status.side_effect = requests.exceptions.HTTPError("502 Bad Gateway")
     resp.json.side_effect = ValueError("No JSON object could be decoded")
 
@@ -83,6 +85,7 @@ def test_raise_for_bigquery_error_falls_back_when_json_invalid():
 def test_get_table_metadata_uses_field_mask_and_session():
     mock_cp = MagicMock(return_value=({"bearer_token": "tok"}, 123))
     mock_session = MagicMock()
+    mock_session.get.return_value.status_code = 200
     mock_session.get.return_value.json.return_value = {"schema": {"fields": []}}
 
     table_ref = arrow_bigquery.api.resources.BigQueryTableId("p", "d", "t")
@@ -257,6 +260,7 @@ def test_get_table_metadata_rejects_invalid_json_or_non_object():
     table_ref = arrow_bigquery.api.resources.BigQueryTableId("p", "d", "t")
 
     mock_session = MagicMock()
+    mock_session.get.return_value.status_code = 200
     mock_session.get.return_value.json.side_effect = ValueError("bad json")
     with pytest.raises(BigQueryError, match="invalid JSON"):
         get_table_metadata(
@@ -302,3 +306,91 @@ def test_get_table_metadata_wraps_request_exceptions_as_bigquery_error(exc):
             session=mock_session,
         )
     assert raised.value.__cause__ is exc
+
+
+@pytest.mark.parametrize(
+    "bad_token",
+    [
+        pytest.param("", id="empty-string"),
+        pytest.param("tok-SECRET\n", id="trailing-newline"),
+        pytest.param("tok-SECRET value", id="embedded-space"),
+        pytest.param("tok-SECRET\x7f", id="del-control-char"),
+        pytest.param("tok-SECRETé", id="non-ascii"),
+        pytest.param(12345, id="non-string"),
+    ],
+)
+def test_get_table_metadata_rejects_invalid_bearer_token_without_leaking(bad_token):
+    mock_cp = MagicMock(return_value=({"bearer_token": bad_token}, 123))
+    table_ref = arrow_bigquery.api.resources.BigQueryTableId("p", "d", "t")
+    mock_session = MagicMock()
+
+    with pytest.raises(
+        BigQueryError, match="invalid bearer token header value"
+    ) as raised:
+        get_table_metadata(
+            table_ref,
+            quota_project_id="q",
+            credentials_provider=mock_cp,
+            user_agent="ua",
+            session=mock_session,
+        )
+
+    assert "SECRET" not in str(raised.value)
+    assert isinstance(raised.value.__cause__, ValueError)
+    assert str(raised.value.__cause__) == "invalid bearer token header value"
+    mock_session.get.assert_not_called()
+
+
+def test_get_table_metadata_disables_redirects():
+    mock_cp = MagicMock(return_value=({"bearer_token": "tok-valid-token"}, 123))
+    table_ref = arrow_bigquery.api.resources.BigQueryTableId("p", "d", "t")
+    mock_response = MagicMock(status_code=200)
+    mock_response.json.return_value = {"schema": {"fields": []}}
+    mock_session = MagicMock()
+    mock_session.get.return_value = mock_response
+
+    result = get_table_metadata(
+        table_ref,
+        quota_project_id="q",
+        credentials_provider=mock_cp,
+        user_agent="ua",
+        session=mock_session,
+    )
+
+    assert result == {"schema": {"fields": []}}
+    assert mock_session.get.call_args.kwargs["allow_redirects"] is False
+    assert (
+        mock_session.get.call_args.kwargs["headers"]["Authorization"]
+        == "Bearer tok-valid-token"
+    )
+
+
+@pytest.mark.parametrize(
+    "status_code",
+    [
+        pytest.param(302, id="302-found"),
+        pytest.param(307, id="307-temporary-redirect"),
+    ],
+)
+def test_get_table_metadata_rejects_redirect_response(status_code):
+    mock_cp = MagicMock(return_value=({"bearer_token": "tok-valid-token"}, 123))
+    table_ref = arrow_bigquery.api.resources.BigQueryTableId("p", "d", "t")
+    mock_response = MagicMock(status_code=status_code)
+    mock_response.json.return_value = {}
+    mock_session = MagicMock()
+    mock_session.get.return_value = mock_response
+
+    with pytest.raises(
+        BigQueryError,
+        match=rf"Unexpected HTTP redirect \({status_code}\)",
+    ):
+        get_table_metadata(
+            table_ref,
+            quota_project_id="q",
+            credentials_provider=mock_cp,
+            user_agent="ua",
+            session=mock_session,
+        )
+
+    mock_response.json.assert_not_called()
+    mock_response.close.assert_called_once()
