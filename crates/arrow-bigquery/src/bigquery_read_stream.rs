@@ -161,7 +161,7 @@ async fn enqueue_decode_batch(
     serialized_record_batch: bytes::Bytes,
     expected_row_count: i64,
     metadata: Arc<StreamMetadata>,
-    tx: &tokio::sync::mpsc::Sender<Result<RecordBatch, BigQueryError>>,
+    tx: &tokio::sync::mpsc::Sender<Result<Vec<RecordBatch>, BigQueryError>>,
     cancel_tx: &Arc<tokio::sync::watch::Sender<bool>>,
     cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> bool {
@@ -196,7 +196,7 @@ pub(crate) struct ReadStreamOptions {
     pub(crate) metadata: Option<Arc<StreamMetadata>>,
     pub(crate) schema_tx: Option<SchemaSender>,
     pub(crate) first_page_check: Option<FirstPageCheck>,
-    pub(crate) tx: tokio::sync::mpsc::Sender<Result<RecordBatch, BigQueryError>>,
+    pub(crate) tx: tokio::sync::mpsc::Sender<Result<Vec<RecordBatch>, BigQueryError>>,
     pub(crate) retry_config: StreamRetryConfig,
     pub(crate) maintain_order: bool,
     pub(crate) cancel_tx: Arc<tokio::sync::watch::Sender<bool>>,
@@ -208,7 +208,7 @@ pub(crate) struct ReadQueryStreamOptions {
     pub(crate) page_row_count: i64,
     pub(crate) read_rows: Option<ReadRows>,
     pub(crate) metadata: Arc<StreamMetadata>,
-    pub(crate) tx: tokio::sync::mpsc::Sender<Result<RecordBatch, BigQueryError>>,
+    pub(crate) tx: tokio::sync::mpsc::Sender<Result<Vec<RecordBatch>, BigQueryError>>,
     pub(crate) retry_config: StreamRetryConfig,
     pub(crate) maintain_order: bool,
     pub(crate) cancel_tx: Arc<tokio::sync::watch::Sender<bool>>,
@@ -220,7 +220,7 @@ pub(crate) struct ReadStream {
     metadata: Option<Arc<StreamMetadata>>,
     schema_tx: Option<SchemaSender>,
     first_page_check: Option<FirstPageCheck>,
-    tx: tokio::sync::mpsc::Sender<Result<RecordBatch, BigQueryError>>,
+    tx: tokio::sync::mpsc::Sender<Result<Vec<RecordBatch>, BigQueryError>>,
     retry_config: StreamRetryConfig,
     decode_queue: DecodeQueue,
     cancel_tx: Arc<tokio::sync::watch::Sender<bool>>,
@@ -906,9 +906,9 @@ pub(crate) mod tests {
         })
         .await;
 
-        let batch1 = rx.recv().await.unwrap().unwrap();
+        let [batch1]: [RecordBatch; 1] = rx.recv().await.unwrap().unwrap().try_into().unwrap();
         assert_eq!(batch1.len(), 3);
-        let batch2 = rx.recv().await.unwrap().unwrap();
+        let [batch2]: [RecordBatch; 1] = rx.recv().await.unwrap().unwrap().try_into().unwrap();
         assert_eq!(batch2.len(), 2);
         assert!(rx.recv().await.is_none());
 
@@ -955,7 +955,7 @@ pub(crate) mod tests {
         })
         .await;
 
-        let batch = rx.recv().await.unwrap().unwrap();
+        let [batch]: [RecordBatch; 1] = rx.recv().await.unwrap().unwrap().try_into().unwrap();
         assert_eq!(batch.len(), 4);
         assert!(rx.recv().await.is_none());
 
@@ -1116,6 +1116,68 @@ pub(crate) mod tests {
             .expect("task should not panic");
     }
 
+    #[tokio::test]
+    async fn test_ordered_stream_with_multi_batch_responses_does_not_deadlock() {
+        let mut schema_bytes = Vec::new();
+        let responses: Vec<_> = (0..8)
+            .map(|i| {
+                let (schema, mut two_batches) = create_test_arrow_payload_with_range(i * 5, 2);
+                let (_, second_batch) = create_test_arrow_payload_with_range(i * 5 + 2, 3);
+                two_batches.extend(second_batch);
+                schema_bytes = schema;
+                ReadRowsResponse::new()
+                    .set_arrow_record_batch(
+                        ArrowRecordBatch::new().set_serialized_record_batch(two_batches),
+                    )
+                    .set_row_count(5)
+            })
+            .collect();
+        let (stub, _) = CannedReadRowsStub::new(responses);
+        let read_rows = Read::from_stub(stub)
+            .read_rows()
+            .set_read_stream("streams/1");
+        // With only 2 slots, the jobs queued behind the running one hold every permit.
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let cancel_tx = Arc::new(cancel_tx);
+
+        let task = tokio::spawn(async move {
+            read_stream(ReadStreamOptions {
+                read_rows,
+                current_offset: 0,
+                metadata: Some(Arc::new(parse_arrow_schema(&schema_bytes).unwrap())),
+                schema_tx: None,
+                first_page_check: None,
+                tx,
+                retry_config: test_retry_config(3),
+                maintain_order: true,
+                cancel_tx,
+                cancel_rx,
+            })
+            .await;
+        });
+        let mut receiver = crate::BigQueryRecordBatchReceiver::new(rx, None, vec![task]);
+        let mut sizes = Vec::new();
+        let mut values = Vec::new();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(batch) = receiver.recv().await {
+                let batch = batch.unwrap();
+                let column = batch.arrays()[0]
+                    .as_any()
+                    .downcast_ref::<polars_arrow::array::Int64Array>()
+                    .unwrap();
+                sizes.push(batch.len());
+                values.extend_from_slice(column.values().as_slice());
+            }
+        })
+        .await
+        .expect("stream should finish without waiting for another channel slot");
+
+        assert_eq!(sizes, [2, 3].repeat(8));
+        assert_eq!(values, (0..40).collect::<Vec<i64>>());
+    }
+
     fn transient_error() -> Error {
         Error::service(
             Status::default()
@@ -1135,7 +1197,7 @@ pub(crate) mod tests {
     type TestReadStream = (
         ReadStream,
         Arc<Mutex<Vec<ReadRowsRequest>>>,
-        tokio::sync::mpsc::Receiver<Result<RecordBatch, BigQueryError>>,
+        tokio::sync::mpsc::Receiver<Result<Vec<RecordBatch>, BigQueryError>>,
     );
 
     fn make_test_read_stream(
@@ -1343,7 +1405,8 @@ pub(crate) mod tests {
             retry_state.is_none(),
             "expected retry_state to be cleared to None after first message, got: {retry_state:?}"
         );
-        let batch = rx.recv().await.expect("expected decoded batch").unwrap();
+        let batches = rx.recv().await.expect("expected decoded batch").unwrap();
+        let [batch]: [RecordBatch; 1] = batches.try_into().unwrap();
         assert_eq!(batch.len(), 5);
     }
 
@@ -1404,7 +1467,8 @@ pub(crate) mod tests {
         };
         assert_eq!(*offset, 8);
         assert!(retry_state.is_none());
-        let batch = rx.recv().await.expect("expected decoded batch").unwrap();
+        let batches = rx.recv().await.expect("expected decoded batch").unwrap();
+        let [batch]: [RecordBatch; 1] = batches.try_into().unwrap();
         assert_eq!(batch.len(), 3);
     }
 

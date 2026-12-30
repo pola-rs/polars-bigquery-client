@@ -396,7 +396,10 @@ impl BigQueryStreamAbortHandle {
 /// and provides a stream-like interface to receive the data.
 pub struct BigQueryRecordBatchReceiver {
     /// The channel receiver for receiving [`RecordBatch`]es produced by the background tasks.
-    rx: tokio::sync::mpsc::Receiver<Result<RecordBatch, BigQueryError>>,
+    /// Each item holds all batches decoded from one response.
+    rx: tokio::sync::mpsc::Receiver<Result<Vec<RecordBatch>, BigQueryError>>,
+    /// Batches from the last item received on `rx` that [`Self::recv`] has not returned yet.
+    pending_batches: std::vec::IntoIter<RecordBatch>,
     /// Set by [`BigQueryStreamAbortHandle::abort`] when an external caller closes the
     /// stream before clean EOF so downstream consumers never mistake abort for EOF.
     aborted: Arc<AtomicBool>,
@@ -428,6 +431,18 @@ impl BigQueryRecordBatchReceiver {
     }
 
     pub async fn recv(&mut self) -> Option<Result<RecordBatch, BigQueryError>> {
+        loop {
+            if let Some(batch) = self.pending_batches.next() {
+                return Some(Ok(batch));
+            }
+            match self.recv_batches().await? {
+                Ok(batches) => self.pending_batches = batches.into_iter(),
+                Err(err) => return Some(Err(err)),
+            }
+        }
+    }
+
+    async fn recv_batches(&mut self) -> Option<Result<Vec<RecordBatch>, BigQueryError>> {
         let item = self.rx.recv().await;
         match &item {
             None => {
@@ -478,12 +493,13 @@ impl BigQueryRecordBatchReceiver {
     }
 
     pub(crate) fn new(
-        rx: tokio::sync::mpsc::Receiver<Result<RecordBatch, BigQueryError>>,
+        rx: tokio::sync::mpsc::Receiver<Result<Vec<RecordBatch>, BigQueryError>>,
         cancel_tx: Option<Arc<tokio::sync::watch::Sender<bool>>>,
         handles: Vec<tokio::task::JoinHandle<()>>,
     ) -> Self {
         Self {
             rx,
+            pending_batches: Vec::new().into_iter(),
             aborted: Arc::new(AtomicBool::new(false)),
             cancel_tx,
             handles,
@@ -495,7 +511,7 @@ impl BigQueryRecordBatchReceiver {
     #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn new_for_testing(
-        rx: tokio::sync::mpsc::Receiver<Result<RecordBatch, BigQueryError>>,
+        rx: tokio::sync::mpsc::Receiver<Result<Vec<RecordBatch>, BigQueryError>>,
         handles: Vec<tokio::task::JoinHandle<()>>,
     ) -> Self {
         Self::new(rx, None, handles)
@@ -731,7 +747,7 @@ impl Client {
         &self,
         table: &BigQueryTableId,
         options: ReadOptions,
-        tx: &tokio::sync::mpsc::Sender<Result<RecordBatch, BigQueryError>>,
+        tx: &tokio::sync::mpsc::Sender<Result<Vec<RecordBatch>, BigQueryError>>,
         cancel_tx: &Arc<tokio::sync::watch::Sender<bool>>,
         cancel_rx: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<(ArrowSchemaRef, Vec<bigquery_read_stream::ReadStreamOptions>), BigQueryError> {
@@ -814,7 +830,7 @@ impl Client {
     async fn switch_to_read_session(
         &self,
         destination_table_read: query::DestinationTableRead,
-        tx: &tokio::sync::mpsc::Sender<Result<RecordBatch, BigQueryError>>,
+        tx: &tokio::sync::mpsc::Sender<Result<Vec<RecordBatch>, BigQueryError>>,
         cancel_tx: &Arc<tokio::sync::watch::Sender<bool>>,
         cancel_rx: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), BigQueryError> {
