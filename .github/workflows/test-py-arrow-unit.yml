@@ -8,6 +8,7 @@ on:
       - docs/source/src/python/**
       - maskfile.md
       - py-arrow-bigquery/**
+      - pyproject.toml
       - .github/workflows/test-py-arrow-unit.yml
   push:
     branches:
@@ -18,6 +19,7 @@ on:
       - docs/source/src/python/**
       - maskfile.md
       - py-arrow-bigquery/**
+      - pyproject.toml
       - .github/workflows/test-py-arrow-unit.yml
 
 concurrency:

@@ -9,6 +9,7 @@ on:
       - maskfile.md
       - py-polars-bigquery/**
       - py-polars-expressions-testing/**
+      - pyproject.toml
       - .github/workflows/test-py-polars-unit.yml
   push:
     branches:
@@ -20,6 +21,7 @@ on:
       - maskfile.md
       - py-polars-bigquery/**
       - py-polars-expressions-testing/**
+      - pyproject.toml
       - .github/workflows/test-py-polars-unit.yml
 
 concurrency:

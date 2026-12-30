@@ -6,3 +6,9 @@ dependencies = []
 
 [tool.uv.workspace]
 members = ["py-arrow-bigquery", "py-polars-bigquery", "py-polars-expressions-testing"]
+
+[tool.uv.config-settings-package]
+# The unit tests need the native test helpers, which release wheels leave out.
+# `--features` replaces the `[tool.maturin]` features in
+# py-arrow-bigquery/pyproject.toml, so `extension-module` is repeated here.
+arrow-bigquery = { build-args = "--features extension-module,testing" }

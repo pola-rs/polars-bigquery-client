@@ -38,7 +38,7 @@ pub struct ArrowStreamExporter {
 }
 
 impl ArrowStreamExporter {
-    #[cfg(feature = "testing")]
+    #[cfg(any(test, feature = "testing"))]
     pub(crate) fn new(
         schema: ArrowSchemaRef,
         receiver: arrow_bigquery_lib::BigQueryRecordBatchReceiver,
@@ -293,7 +293,7 @@ impl ArrowStreamExporter {
     }
 }
 
-#[cfg(all(test, feature = "testing"))]
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
