@@ -65,7 +65,12 @@ def test_compile_query_plan_rejects_non_query_scan_leaf() -> None:
 
 def test_compile_query_plan_maintain_order_true_bypasses_pushdown() -> None:
     raw = "\n  SELECT a, b FROM t ORDER BY a;  \n"
-    scan = _scan(raw, maintain_order=True, explicit_schema=True)
+    scan = _scan(
+        raw,
+        maintain_order=True,
+        explicit_schema=True,
+        bq_types={"a": BQType.INT64, "b": BQType.STRING},
+    )
     # Include a superseded intermediate Project to verify normalization still runs.
     plan = Project(
         input=Filter(
@@ -564,20 +569,29 @@ def test_compile_query_plan_length_guard_tiers_and_utf8() -> None:
     assert c_unrewritten.degraded_reason is None
 
     # Tier 1: multi-byte UTF-8 boundary check (é is 2 bytes, 🦀 is 4 bytes)
-    scan = _scan("SELECT a, b, c FROM t", columns=("a", "b", "c"))
+    scan = _scan(
+        "SELECT a, b, c FROM t",
+        columns=("a", "b", "c"),
+        bq_types={"a": BQType.INT64, "b": BQType.STRING, "c": BQType.INT64},
+    )
+    scan_str_a = _scan(
+        "SELECT a, b, c FROM t",
+        columns=("a", "b", "c"),
+        bq_types={"a": BQType.STRING, "b": BQType.STRING, "c": BQType.INT64},
+    )
     pred_utf8 = pl.col("a") == "ééé"
-    c_fit = compile_query_plan(Filter(input=scan, predicate=pred_utf8))
+    c_fit = compile_query_plan(Filter(input=scan_str_a, predicate=pred_utf8))
     exact_len = len(c_fit.sql.encode("utf-8"))
     assert exact_len > len(c_fit.sql)  # confirm multi-byte UTF-8 inflation
     assert (
         compile_query_plan(
-            Filter(input=scan, predicate=pred_utf8), max_sql_bytes=exact_len
+            Filter(input=scan_str_a, predicate=pred_utf8), max_sql_bytes=exact_len
         ).degraded_reason
         is None
     )
     # One byte smaller degrades to Tier 4 verbatim fallback (no |> SELECT or |> LIMIT left)
     c_over = compile_query_plan(
-        Filter(input=scan, predicate=pred_utf8), max_sql_bytes=exact_len - 1
+        Filter(input=scan_str_a, predicate=pred_utf8), max_sql_bytes=exact_len - 1
     )
     assert c_over.degraded_reason == "sql_length_skipped_pushdown"
     assert c_over.sql == "SELECT a, b, c FROM t"
@@ -604,7 +618,7 @@ def test_compile_query_plan_length_guard_tiers_and_utf8() -> None:
     pred_tie = (pl.col("a") == "xx") & (pl.col("b") == "yy")
     keep_left = "SELECT a, b, c FROM t\n|> WHERE (`a` = 'xx')"
     c_tie = compile_query_plan(
-        Filter(input=scan, predicate=pred_tie),
+        Filter(input=scan_str_a, predicate=pred_tie),
         max_sql_bytes=len(keep_left.encode("utf-8")),
     )
     assert c_tie.degraded_reason == "sql_length_pruned_conjuncts"
@@ -612,7 +626,7 @@ def test_compile_query_plan_length_guard_tiers_and_utf8() -> None:
 
     # Tier 2 cross-filter tie-breaking: drops later Filter stage first
     plan_two_filters = Filter(
-        input=Filter(input=scan, predicate=pl.col("a") == "xx"),
+        input=Filter(input=scan_str_a, predicate=pl.col("a") == "xx"),
         predicate=pl.col("b") == "yy",
     )
     c_two_tie = compile_query_plan(
@@ -723,6 +737,7 @@ def test_query_executor_execute_logging_and_arguments(caplog) -> None:
         maintain_order=False,
         compression="zstd",
         use_query_cache=False,
+        bq_types={"a": BQType.INT64, "b": BQType.STRING, "c": BQType.INT64},
     )
     plan = build_io_source_plan(
         scan,
@@ -961,7 +976,7 @@ def test_compile_query_plan_inner_query_fast_path_and_large_conjunct_scaling() -
     many_expr = pl.all_horizontal(
         *[pl.col("a") == f"val_{i:04d}_" + "x" * 400 for i in range(2000)]
     )
-    scan = _scan("SELECT a FROM t", columns=("a",))
+    scan = _scan("SELECT a FROM t", columns=("a",), bq_types={"a": BQType.STRING})
     plan = Filter(input=scan, predicate=many_expr)
     t0 = time.perf_counter()
     compiled = compile_query_plan(plan, max_sql_bytes=100_000)

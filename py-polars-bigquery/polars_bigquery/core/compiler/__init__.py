@@ -4,7 +4,7 @@ import dataclasses
 import io
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import polars as pl
@@ -13,6 +13,7 @@ from polars_bigquery.core.compiler import ir, parser, rewriter, sql
 from polars_bigquery.core.compiler.parser import json_to_ir
 from polars_bigquery.core.compiler.rewriter import rewrite_ir
 from polars_bigquery.core.compiler.sql import ir_to_sql
+from polars_bigquery.core.types import BQType
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,6 @@ __all__ = [
     "ir_to_sql",
     "json_to_ir",
     "parser",
-    "predicate_to_row_restriction",
     "rewrite_ir",
     "rewriter",
     "sql",
@@ -85,29 +85,37 @@ class CompiledPredicate:
         return format_conjuncts_sql(self.conjuncts)
 
 
-def _json_expr_to_compiled_predicate(expr_json: dict[str, Any]) -> CompiledPredicate:
+def _require_bq_types_mapping(bq_types: object) -> None:
+    """Raise `TypeError` unless `bq_types` is a `Mapping`."""
+    if not isinstance(bq_types, Mapping):
+        msg = f"bq_types must be a Mapping[str, BQType], got {type(bq_types).__name__}."
+        raise TypeError(msg)
+
+
+def _json_expr_to_compiled_predicate(
+    expr_json: dict[str, Any], *, bq_types: Mapping[str, BQType]
+) -> CompiledPredicate:
     """Compile a Polars expression JSON dict into structured `AND` conjuncts."""
+    _require_bq_types_mapping(bq_types)
     ir_tree = json_to_ir(expr_json)
     ir_tree = rewrite_ir(ir_tree)
     conjuncts, is_exact = sql.compile_ir_conjuncts_to_sql(ir_tree)
     return CompiledPredicate(conjuncts=conjuncts, is_exact=is_exact)
 
 
-def compile_predicate(predicate: pl.Expr) -> CompiledPredicate:
+def compile_predicate(
+    predicate: pl.Expr, *, bq_types: Mapping[str, BQType]
+) -> CompiledPredicate:
     """Compile a Polars filter expression into structured SQL conjuncts and exactness."""
+    _require_bq_types_mapping(bq_types)
     predicate_json_file = io.BytesIO()
     try:
         predicate.meta.serialize(predicate_json_file, format="json")
         predicate_json_file.seek(0)
         predicate_json = json.load(predicate_json_file)
-        return _json_expr_to_compiled_predicate(predicate_json)
+        return _json_expr_to_compiled_predicate(predicate_json, bq_types=bq_types)
     except (RecursionError, json.JSONDecodeError, pl.exceptions.PolarsError):
         logger.debug(
             "Predicate could not be serialized or parsed; falling back to local filtering.",
         )
         return CompiledPredicate(conjuncts=(), is_exact=False)
-
-
-def predicate_to_row_restriction(predicate: pl.Expr) -> str:
-    """Orchestrate compilation of a Polars expression to a BigQuery row restriction SQL string."""
-    return compile_predicate(predicate).sql

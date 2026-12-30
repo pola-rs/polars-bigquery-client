@@ -477,7 +477,9 @@ def compile_query_plan(
     initial_filter_states: dict[int, tuple[tuple[str, ...], bool]] = {}
     for op_idx, op in enumerate(normalized_ops):
         if isinstance(op, Filter):
-            compiled_pred = compiler.compile_predicate(op.predicate)
+            compiled_pred = compiler.compile_predicate(
+                op.predicate, bq_types=source.bq_types
+            )
             initial_filter_states[op_idx] = (
                 compiled_pred.conjuncts,
                 compiled_pred.is_exact,
