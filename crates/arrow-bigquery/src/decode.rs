@@ -341,7 +341,7 @@ pub(crate) struct DecodeJob {
     pub(crate) serialized_record_batch: bytes::Bytes,
     pub(crate) expected_row_count: i64,
     pub(crate) metadata: Arc<StreamMetadata>,
-    pub(crate) permit: tokio::sync::mpsc::OwnedPermit<Result<RecordBatch, BigQueryError>>,
+    pub(crate) permit: tokio::sync::mpsc::OwnedPermit<Result<Vec<RecordBatch>, BigQueryError>>,
     pub(crate) cancel_tx: Arc<tokio::sync::watch::Sender<bool>>,
     pub(crate) cancel_rx: tokio::sync::watch::Receiver<bool>,
 }
@@ -385,18 +385,9 @@ impl DecodeJob {
 
         match res {
             Ok(batches) => {
-                let mut iter = batches.into_iter();
-                if let Some(first) = iter.next() {
-                    let tx = permit.send(Ok(first));
-                    for batch in iter {
-                        if *cancel_rx.borrow() || tx.is_closed() {
-                            return;
-                        }
-                        if tx.blocking_send(Ok(batch)).is_err() {
-                            return;
-                        }
-                    }
-                }
+                // Send every batch with the one reserved permit. Waiting here for another
+                // slot can deadlock: queued jobs hold the slots until this job finishes.
+                let _ = permit.send(Ok(batches));
             },
             Err(err) => {
                 let _ = cancel_tx.send_replace(true);
@@ -575,7 +566,7 @@ mod tests {
         let mut expected_next = 0_i64;
         let mut received_sizes = Vec::new();
         while let Some(res) = rx.recv().await {
-            let batch = res.unwrap();
+            let [batch]: [RecordBatch; 1] = res.unwrap().try_into().unwrap();
             received_sizes.push(batch.len());
             let col = batch.arrays()[0]
                 .as_any()
@@ -628,7 +619,7 @@ mod tests {
 
         let mut all_values = Vec::with_capacity(next_start as usize);
         while let Some(res) = rx.recv().await {
-            let batch = res.unwrap();
+            let [batch]: [RecordBatch; 1] = res.unwrap().try_into().unwrap();
             let col = batch.arrays()[0]
                 .as_any()
                 .downcast_ref::<Int64Array>()

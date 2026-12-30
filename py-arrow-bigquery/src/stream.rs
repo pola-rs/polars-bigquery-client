@@ -325,8 +325,8 @@ mod tests {
         )
         .unwrap();
         rt.block_on(async {
-            tx.send(Ok(batch1)).await.unwrap();
-            tx.send(Ok(batch2)).await.unwrap();
+            tx.send(Ok(vec![batch1])).await.unwrap();
+            tx.send(Ok(vec![batch2])).await.unwrap();
             drop(tx);
         });
         let receiver = arrow_bigquery_lib::BigQueryRecordBatchReceiver::new_for_testing(rx, vec![]);
