@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import polars as pl
 import pytest
+from polars_expressions_testing import unsupported
 
 from polars_bigquery.core import compiler
 from polars_bigquery.core.compiler._literals import (
@@ -168,6 +169,10 @@ def _compile_ir(
     return compiler.CompiledPredicate(conjuncts=conjuncts, is_exact=is_exact)
 
 
+def _unsupported_expr(name: str = "x") -> pl.Expr:
+    return unsupported(pl.col(name)) > 0
+
+
 def _collect_concrete_ir_subclasses() -> set[type[Expr]]:
     found: set[type[Expr]] = set()
     stack: list[type[Expr]] = list(Expr.__subclasses__())
@@ -255,6 +260,25 @@ def test_non_bq_type_column_value_raises_type_error(bad_value: Any) -> None:
     with pytest.raises(TypeError, match="BQType"):
         validate_ir_types(
             Eq(Column("a"), IntLiteral(1)),
+            bq_types={"a": bad_value},  # type: ignore[dict-item]
+        )
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        pytest.param("INT64", id="str"),
+        pytest.param(None, id="none"),
+        pytest.param(1, id="int"),
+        pytest.param(pl.Int64, id="polars_dtype"),
+    ],
+)
+def test_compile_predicate_non_bq_type_column_value_raises_type_error(
+    bad_value: Any,
+) -> None:
+    with pytest.raises(TypeError, match="BQType"):
+        compiler.compile_predicate(
+            pl.col("a") == 1,
             bq_types={"a": bad_value},  # type: ignore[dict-item]
         )
 
@@ -567,6 +591,65 @@ def test_non_bool_root_degrades(raw_root: Expr, bq_types: Mapping[str, BQType]) 
 
 
 @pytest.mark.parametrize(
+    ("expr", "bq_types"),
+    [
+        pytest.param((pl.col("i") & 1) == 1, {"i": BQType.INT64}, id="bitwise_and"),
+        pytest.param((pl.col("i") | 1) == 1, {"i": BQType.INT64}, id="bitwise_or"),
+        pytest.param(~pl.col("i"), {"i": BQType.INT64}, id="bitwise_not"),
+        pytest.param(
+            pl.lit(True) | pl.col("i"), {"i": BQType.INT64}, id="or_with_int64"
+        ),
+        pytest.param(
+            pl.lit(False) & pl.col("i"), {"i": BQType.INT64}, id="and_with_int64"
+        ),
+        pytest.param(pl.col("i"), {"i": BQType.INT64}, id="int64_col"),
+        pytest.param(pl.col("s"), {"s": BQType.STRING}, id="string_col"),
+        pytest.param(pl.col("j"), {"j": BQType.JSON}, id="json_col"),
+        pytest.param(pl.col("arr"), {"arr": BQType.ARRAY}, id="array_col"),
+    ],
+)
+def test_compile_predicate_degrades_bitwise_and_non_bool_roots(
+    expr: pl.Expr, bq_types: Mapping[str, BQType]
+) -> None:
+    assert compiler.compile_predicate(expr, bq_types=bq_types) == (
+        compiler.CompiledPredicate((), False)
+    )
+
+
+@pytest.mark.parametrize(
+    ("expr", "expected"),
+    [
+        pytest.param(
+            pl.lit(True) & pl.lit(None),
+            compiler.CompiledPredicate((), False),
+            id="and_true_null_degrades",
+        ),
+        pytest.param(
+            pl.lit(True) & pl.when(pl.col("b") == 2).then(None),
+            compiler.CompiledPredicate((), False),
+            id="and_true_when_null_degrades",
+        ),
+        pytest.param(
+            (pl.lit(True) & pl.lit(None)) | (pl.lit(True) & pl.lit(None)),
+            compiler.CompiledPredicate(("(NULL OR NULL)",), True),
+            id="or_null_null_kept_after_rewrite",
+        ),
+        pytest.param(
+            ((pl.lit(True) & pl.lit(None)) & (pl.lit(True) & pl.lit(None))).is_null(),
+            compiler.CompiledPredicate(("((NULL AND NULL) IS NULL)",), True),
+            id="is_null_over_and_null_null_kept",
+        ),
+    ],
+)
+def test_compile_predicate_post_rewrite_null_guards(
+    expr: pl.Expr,
+    expected: compiler.CompiledPredicate,
+    int_pair_bq_types: Mapping[str, BQType],
+) -> None:
+    assert compiler.compile_predicate(expr, bq_types=int_pair_bq_types) == expected
+
+
+@pytest.mark.parametrize(
     "expr",
     [
         pytest.param(Or(BoolLiteral(True), Column("i")), id="or_with_int64"),
@@ -740,6 +823,15 @@ def test_ternary_case3_all_null_root_compiles_to_empty(
     )
 
 
+def test_compile_predicate_ternary_all_null_chain_degrades(
+    int_pair_bq_types: Mapping[str, BQType],
+) -> None:
+    expr = pl.when(pl.col("a") == 1).then(None).when(pl.col("b") == 2).then(None)
+    assert compiler.compile_predicate(
+        expr, bq_types=int_pair_bq_types
+    ) == compiler.CompiledPredicate((), False)
+
+
 @pytest.mark.parametrize(
     ("truthy", "falsy"),
     [
@@ -787,6 +879,48 @@ def test_ternary_case5_non_bool_scalar_with_unsupported_degrades_silently(
     assert datatypes_caplog.messages == []
 
 
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(
+            pl.when(pl.col("a") == 1)
+            .then(pl.lit("ok"))
+            .when(_unsupported_expr())
+            .then(None)
+            == "ok",
+            id="case3_inner_unsupported_pred",
+        ),
+        pytest.param(
+            pl.when(pl.col("a") == 1)
+            .then(pl.lit("ok"))
+            .when(pl.col("b") == 2)
+            .then(_unsupported_expr())
+            .otherwise(None)
+            == "ok",
+            id="case6_inner_unsupported_branch",
+        ),
+    ],
+)
+def test_compile_predicate_ternary_non_bool_chain_with_unsupported_degrades_silently(
+    expr: pl.Expr,
+    int_pair_bq_types: Mapping[str, BQType],
+    datatypes_caplog: pytest.LogCaptureFixture,
+) -> None:
+    assert compiler.compile_predicate(
+        expr, bq_types=int_pair_bq_types
+    ) == compiler.CompiledPredicate((), False)
+    assert datatypes_caplog.messages == []
+
+
+def test_compile_predicate_ternary_bool_chain_with_unsupported_is_inexact(
+    int_pair_bq_types: Mapping[str, BQType],
+) -> None:
+    expr = pl.when(pl.col("a") == 1).then(True).when(_unsupported_expr()).then(None)
+    assert (
+        compiler.compile_predicate(expr, bq_types=int_pair_bq_types).is_exact is False
+    )
+
+
 def test_ternary_case3_inner_null_with_unsupported_propagates_has_unsupported(
     int_pair_bq_types: Mapping[str, BQType],
     datatypes_caplog: pytest.LogCaptureFixture,
@@ -816,6 +950,18 @@ def test_ternary_wrapped_non_bool_chain_with_all_null_tail_compiles_case_when(
         ),
         bq_types=int_pair_bq_types,
     )
+    assert compiled.is_exact is True
+    assert "CASE WHEN" in compiled.sql
+
+
+def test_compile_predicate_ternary_wrapped_non_bool_chain_compiles_case_when(
+    int_pair_bq_types: Mapping[str, BQType],
+) -> None:
+    expr = (
+        pl.when(pl.col("a") == 1).then(pl.lit("ok")).when(pl.col("b") == 2).then(None)
+        == "ok"
+    )
+    compiled = compiler.compile_predicate(expr, bq_types=int_pair_bq_types)
     assert compiled.is_exact is True
     assert "CASE WHEN" in compiled.sql
 
@@ -896,6 +1042,65 @@ def test_null_check_degrades_array_and_list_literal(
     bq_types: Mapping[str, BQType],
 ) -> None:
     assert validate_ir_types(expr, bq_types=bq_types) == Unsupported()
+
+
+@pytest.mark.parametrize(
+    ("expr", "sql_op"),
+    [
+        pytest.param(pl.col("c").is_null(), "IS NULL", id="is_null"),
+        pytest.param(pl.col("c").is_not_null(), "IS NOT NULL", id="is_not_null"),
+    ],
+)
+@pytest.mark.parametrize(
+    "bq_type",
+    [BQType.JSON, BQType.GEOGRAPHY, BQType.STRUCT],
+    ids=lambda t: t.name,
+)
+def test_compile_predicate_null_check_allows_non_array_opaque_column(
+    expr: pl.Expr,
+    sql_op: str,
+    bq_type: BQType,
+) -> None:
+    assert compiler.compile_predicate(
+        expr, bq_types={"c": bq_type}
+    ) == compiler.CompiledPredicate((f"(`c` {sql_op})",), True)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pl.col("arr").is_null(), id="is_null"),
+        pytest.param(pl.col("arr").is_not_null(), id="is_not_null"),
+    ],
+)
+def test_compile_predicate_null_check_degrades_array_column(expr: pl.Expr) -> None:
+    assert compiler.compile_predicate(
+        expr, bq_types={"arr": BQType.ARRAY}
+    ) == compiler.CompiledPredicate((), False)
+
+
+@pytest.mark.parametrize("bq_type", tuple(OPAQUE_BQ_TYPES), ids=lambda t: t.name)
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pl.col("c") == "x", id="eq_literal"),
+        pytest.param(pl.col("c") == pl.col("c"), id="eq_self"),
+        pytest.param(pl.col("c").is_in(["x"]), id="is_in"),
+        pytest.param(pl.col("c").str.contains("x", literal=True), id="str_contains"),
+        pytest.param(pl.coalesce([pl.col("c"), pl.col("c")]) == "x", id="coalesce"),
+        pytest.param(pl.col("c").fill_null("x") == "x", id="fill_null"),
+        pytest.param(
+            pl.when(pl.col("flag")).then(pl.col("c")).otherwise(None) == "x",
+            id="when_then",
+        ),
+    ],
+)
+def test_compile_predicate_degrades_opaque_column_operations(
+    bq_type: BQType, expr: pl.Expr
+) -> None:
+    assert compiler.compile_predicate(
+        expr, bq_types={"c": bq_type, "flag": BQType.BOOL}
+    ) == compiler.CompiledPredicate((), False)
 
 
 @pytest.mark.parametrize(
@@ -1227,6 +1432,53 @@ def test_fill_null_with_null_fallback_degrades() -> None:
     )
 
 
+@pytest.mark.parametrize("strategy", ["zero", "one"])
+@pytest.mark.parametrize("bq_type", _NUMERIC_FILL_NULL_BQ_TYPES, ids=lambda t: t.name)
+def test_compile_predicate_fill_null_strategy_accepts_numeric_types(
+    strategy: str, bq_type: BQType
+) -> None:
+    compiled = compiler.compile_predicate(
+        pl.col("c").fill_null(strategy=strategy) == 0,  # type: ignore[arg-type]
+        bq_types={"c": bq_type},
+    )
+    assert compiled.is_exact is True and "IFNULL" in compiled.sql
+
+
+@pytest.mark.parametrize("strategy", ["zero", "one"])
+@pytest.mark.parametrize(
+    "bq_type", _NON_NUMERIC_FILL_NULL_BQ_TYPES, ids=lambda t: t.name
+)
+def test_compile_predicate_fill_null_strategy_degrades_non_numeric_types(
+    strategy: str, bq_type: BQType
+) -> None:
+    compiled = compiler.compile_predicate(
+        pl.col("c").fill_null(strategy=strategy) == 0,  # type: ignore[arg-type]
+        bq_types={"c": bq_type},
+    )
+    assert compiled == compiler.CompiledPredicate((), False)
+
+
+@pytest.mark.parametrize(
+    ("expr", "bq_types"),
+    [
+        pytest.param(
+            pl.col("s").fill_null("fallback") == "x",
+            {"s": BQType.STRING},
+            id="string",
+        ),
+        pytest.param(
+            pl.col("b").fill_null(False) == True,
+            {"b": BQType.BOOL},
+            id="bool",
+        ),
+    ],
+)
+def test_compile_predicate_fill_null_matching_scalar_compiles_exact(
+    expr: pl.Expr, bq_types: Mapping[str, BQType]
+) -> None:
+    assert compiler.compile_predicate(expr, bq_types=bq_types).is_exact is True
+
+
 @pytest.mark.parametrize(
     "unary_cls", [Uppercase, Lowercase], ids=lambda cls: cls.__name__
 )
@@ -1341,6 +1593,23 @@ def test_is_in_degrades_null_lhs() -> None:
         )
         == Unsupported()
     )
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pytest.param(pl.col("a").is_in([]), id="empty_list"),
+        pytest.param(pl.col("a").is_in([1.0, float("nan")]), id="nan_list"),
+    ],
+)
+def test_compile_predicate_stage1_degraded_is_in_propagates_silently(
+    expr: pl.Expr,
+    datatypes_caplog: pytest.LogCaptureFixture,
+) -> None:
+    assert compiler.compile_predicate(
+        expr, bq_types={"a": BQType.FLOAT64}
+    ) == compiler.CompiledPredicate((), False)
+    assert datatypes_caplog.messages == []
 
 
 def test_column_lookup_is_case_sensitive(
